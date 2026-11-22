@@ -166,6 +166,11 @@ export default function ShippingPage() {
         let finalCarrier = newShipmentData.carrier;
         let finalTracking = newShipmentData.trackingNo;
 
+        if (!newShipmentData.fromWarehouseId) {
+            showAlert('Source Warehouse is required', 'warning');
+            return;
+        }
+
         if (shipmentType === 'local') {
             if (!newShipmentData.driverName) {
                 showAlert('Driver Name is required', 'warning');
@@ -192,7 +197,7 @@ export default function ShippingPage() {
             trackingNo: finalTracking,
             destination: newShipmentData.destination || undefined,
             type: shipmentType === 'transfer' ? 'Transfer' : 'Outbound',
-            fromWarehouseId: shipmentType === 'transfer' ? parseInt(newShipmentData.fromWarehouseId) : undefined,
+            fromWarehouseId: parseInt(newShipmentData.fromWarehouseId),
             toWarehouseId: shipmentType === 'transfer' ? parseInt(newShipmentData.toWarehouseId) : undefined
         });
 
@@ -1127,16 +1132,29 @@ export default function ShippingPage() {
                             </div>
 
                             {shipmentType !== 'transfer' && (
-                                <div className="form-group">
-                                    <label>Destination (Customer / Address)</label>
-                                    <input
-                                        type="text"
-                                        className="input-group"
-                                        value={newShipmentData.destination}
-                                        placeholder="e.g. Acme Corp, Tel Aviv"
-                                        onChange={e => setNewShipmentData({ ...newShipmentData, destination: e.target.value })}
-                                    />
-                                </div>
+                                <>
+                                    <div className="form-group">
+                                        <label>Source Warehouse</label>
+                                        <select
+                                            className="input-group"
+                                            value={newShipmentData.fromWarehouseId}
+                                            onChange={e => setNewShipmentData({ ...newShipmentData, fromWarehouseId: e.target.value })}
+                                        >
+                                            <option value="">Select Source Warehouse...</option>
+                                            {warehouses.map(w => <option key={w.id} value={w.id}>{w.name}</option>)}
+                                        </select>
+                                    </div>
+                                    <div className="form-group">
+                                        <label>Destination (Customer / Address)</label>
+                                        <input
+                                            type="text"
+                                            className="input-group"
+                                            value={newShipmentData.destination}
+                                            placeholder="e.g. Acme Corp, Tel Aviv"
+                                            onChange={e => setNewShipmentData({ ...newShipmentData, destination: e.target.value })}
+                                        />
+                                    </div>
+                                </>
                             )}
 
                             {shipmentType === 'carrier' && (

@@ -1,8 +1,8 @@
 'use client'
 
 import React, { useState, useEffect, useRef } from 'react';
-import { Search, Filter, Plus, Upload, MoreHorizontal, X, FileSpreadsheet, Edit2, Check, MapPin, Package, History, Loader2 } from 'lucide-react';
-import { getItems, createItem, updateItem, deleteItem, updateStock, importBOM, importItems, updateItemCost, bulkDeleteItems, bulkUpdateStock, createAssemblyFromItems, createSaleFromInventory, getItemHistory } from './actions';
+import { Search, Filter, Plus, Upload, MoreHorizontal, X, FileSpreadsheet, Edit2, Check, MapPin, Package, History, Loader2, ArrowRightLeft } from 'lucide-react';
+import { getItems, createItem, updateItem, deleteItem, updateStock, transferItemStock, importBOM, importItems, updateItemCost, bulkDeleteItems, bulkUpdateStock, createAssemblyFromItems, createSaleFromInventory, getItemHistory } from './actions';
 import { getInspectionRecords, getInspectionFile } from '../quality/actions';
 import { getWarehouses } from '../shipping/actions';
 import * as XLSX from 'xlsx';
@@ -290,9 +290,10 @@ export default function InventoryPage() {
 
     // -- Stock Adjustment Modal --
     const [showStockModal, setShowStockModal] = useState(false);
-    const [stockModalData, setStockModalData] = useState<{ item: any, warehouseId: string, mode: 'set' | 'add' | 'remove', quantity: number, currentWhStock: number, location: string }>({
+    const [stockModalData, setStockModalData] = useState<{ item: any, warehouseId: string, toWarehouseId: string, mode: 'set' | 'add' | 'remove' | 'transfer', quantity: number, currentWhStock: number, location: string }>({
         item: null,
         warehouseId: '',
+        toWarehouseId: '',
         mode: 'set',
         quantity: 0,
         currentWhStock: 0,
@@ -302,12 +303,15 @@ export default function InventoryPage() {
     function openStockModal(item: any) {
         // Default to first warehouse if available, or empty
         const defaultWhId = warehouses.length > 0 ? String(warehouses[0].id) : '';
+        const defaultToWh = warehouses.find(w => String(w.id) !== defaultWhId);
+        const defaultToWhId = defaultToWh ? String(defaultToWh.id) : '';
         const currentStock = getStockForWarehouse(item, defaultWhId);
         const currentLocation = getLocationForWarehouse(item, defaultWhId);
 
         setStockModalData({
             item,
             warehouseId: defaultWhId,
+            toWarehouseId: defaultToWhId,
             mode: 'set',
             quantity: currentStock,
             currentWhStock: currentStock,
@@ -333,16 +337,52 @@ export default function InventoryPage() {
         if (showStockModal && stockModalData.item) {
             const current = getStockForWarehouse(stockModalData.item, stockModalData.warehouseId);
             const currentLocation = getLocationForWarehouse(stockModalData.item, stockModalData.warehouseId);
-            setStockModalData(prev => ({ ...prev, currentWhStock: current, location: currentLocation }));
+            setStockModalData(prev => {
+                let nextToWhId = prev.toWarehouseId;
+                if (nextToWhId === prev.warehouseId) {
+                    const altWh = warehouses.find(w => String(w.id) !== String(prev.warehouseId));
+                    nextToWhId = altWh ? String(altWh.id) : '';
+                }
+                return { ...prev, currentWhStock: current, location: currentLocation, toWarehouseId: nextToWhId };
+            });
         }
-    }, [stockModalData.warehouseId, showStockModal, stockModalData.item]);
+    }, [stockModalData.warehouseId, showStockModal, stockModalData.item, warehouses]);
 
 
     async function handleStockSave() {
-        const { item, warehouseId, mode, quantity, currentWhStock, location } = stockModalData;
+        const { item, warehouseId, toWarehouseId, mode, quantity, currentWhStock, location } = stockModalData;
         if (!item) return;
         if (!warehouseId) {
             showAlert('Please select a warehouse', 'warning');
+            return;
+        }
+
+        if (mode === 'transfer') {
+            if (!toWarehouseId) {
+                showAlert('Please select a destination warehouse', 'warning');
+                return;
+            }
+            if (warehouseId === toWarehouseId) {
+                showAlert('Source and destination warehouses must be different', 'warning');
+                return;
+            }
+            if (quantity <= 0) {
+                showAlert('Transfer quantity must be greater than 0', 'warning');
+                return;
+            }
+            if (currentWhStock - quantity < 0) {
+                showAlert(`Insufficient stock in source warehouse (Available: ${currentWhStock})`, 'warning');
+                return;
+            }
+
+            const res = await transferItemStock(item.id, parseInt(warehouseId), parseInt(toWarehouseId), quantity);
+            if (res.success) {
+                setShowStockModal(false);
+                loadItems();
+                showAlert('Stock transferred successfully', 'success');
+            } else {
+                showAlert(res.error || 'Failed to transfer stock', 'error');
+            }
             return;
         }
 
@@ -1788,7 +1828,9 @@ export default function InventoryPage() {
 
                             {/* 1. Warehouse Selection */}
                             <div style={{ marginBottom: '1.5rem' }}>
-                                <label style={{ display: 'block', marginBottom: '0.5rem', fontSize: '0.875rem' }}>Warehouse</label>
+                                <label style={{ display: 'block', marginBottom: '0.5rem', fontSize: '0.875rem' }}>
+                                    {stockModalData.mode === 'transfer' ? 'From Warehouse (Source)' : 'Warehouse'}
+                                </label>
                                 <select
                                     className="input-group"
                                     style={{ width: '100%', padding: '0.75rem', background: 'var(--bg-dark)', border: '1px solid var(--border-color)', borderRadius: '0.375rem', color: 'white' }}
@@ -1832,12 +1874,52 @@ export default function InventoryPage() {
                                         >
                                             <Edit2 size={14} style={{ display: 'inline', verticalAlign: 'text-bottom', marginRight: '0.25rem' }} /> Set
                                         </button>
+                                        <button
+                                            style={{ flex: 1, padding: '0.5rem', borderRadius: '0.375rem', border: 'none', cursor: 'pointer', background: stockModalData.mode === 'transfer' ? '#3b82f6' : 'var(--bg-dark)', color: stockModalData.mode === 'transfer' ? 'white' : 'var(--text-muted)' }}
+                                            onClick={() => {
+                                                const altWh = warehouses.find(w => String(w.id) !== String(stockModalData.warehouseId));
+                                                setStockModalData(prev => ({
+                                                    ...prev,
+                                                    mode: 'transfer',
+                                                    quantity: 0,
+                                                    toWarehouseId: prev.toWarehouseId && prev.toWarehouseId !== prev.warehouseId ? prev.toWarehouseId : (altWh ? String(altWh.id) : '')
+                                                }));
+                                            }}
+                                        >
+                                            <ArrowRightLeft size={14} style={{ display: 'inline', verticalAlign: 'text-bottom', marginRight: '0.25rem' }} /> Transfer
+                                        </button>
                                     </div>
+
+                                    {/* Destination Warehouse Selection (Only in Transfer Mode) */}
+                                    {stockModalData.mode === 'transfer' && (
+                                        <div style={{ marginBottom: '1.5rem' }}>
+                                            <label style={{ display: 'block', marginBottom: '0.5rem', fontSize: '0.875rem' }}>To Warehouse (Destination)</label>
+                                            <select
+                                                className="input-group"
+                                                style={{ width: '100%', padding: '0.75rem', background: 'var(--bg-dark)', border: '1px solid #3b82f6', borderRadius: '0.375rem', color: 'white' }}
+                                                value={stockModalData.toWarehouseId}
+                                                onChange={e => setStockModalData(prev => ({ ...prev, toWarehouseId: e.target.value }))}
+                                            >
+                                                <option value="" disabled>Select Destination Warehouse...</option>
+                                                {warehouses
+                                                    .filter(w => String(w.id) !== String(stockModalData.warehouseId))
+                                                    .map(w => (
+                                                        <option key={w.id} value={w.id}>
+                                                            {w.name} ({w.type}) — Current: {getStockForWarehouse(stockModalData.item, String(w.id))}
+                                                        </option>
+                                                    ))}
+                                            </select>
+                                        </div>
+                                    )}
 
                                     {/* 3. Quantity + Location Input */}
                                     <div style={{ marginBottom: '1.5rem' }}>
                                         <label style={{ display: 'block', marginBottom: '0.5rem', fontSize: '0.875rem' }}>
-                                            {stockModalData.mode === 'set' ? 'New Total Quantity' : 'Quantity to ' + (stockModalData.mode === 'add' ? 'Add' : 'Remove')}
+                                            {stockModalData.mode === 'set'
+                                                ? 'New Total Quantity'
+                                                : stockModalData.mode === 'transfer'
+                                                    ? 'Quantity to Transfer'
+                                                    : 'Quantity to ' + (stockModalData.mode === 'add' ? 'Add' : 'Remove')}
                                         </label>
                                         <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
                                             <input
@@ -1848,36 +1930,58 @@ export default function InventoryPage() {
                                                 onChange={e => setStockModalData(prev => ({ ...prev, quantity: parseFloat(e.target.value) || 0 }))}
                                                 autoFocus
                                                 min="0"
+                                                max={stockModalData.mode === 'transfer' ? stockModalData.currentWhStock : undefined}
                                                 step="any"
                                             />
-                                            <div style={{ fontSize: '0.875rem', color: 'var(--text-muted)', textAlign: 'right' }}>
-                                                Resulting Stock: <strong style={{ color: 'var(--primary)' }}>
-                                                    {stockModalData.mode === 'set' ? stockModalData.quantity :
-                                                        stockModalData.mode === 'add' ? stockModalData.currentWhStock + stockModalData.quantity :
-                                                            stockModalData.currentWhStock - stockModalData.quantity}
-                                                </strong>
-                                            </div>
+                                            {stockModalData.mode === 'transfer' ? (
+                                                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.85rem', color: 'var(--text-muted)', marginTop: '0.25rem' }}>
+                                                    <span>
+                                                        Remaining in Source: <strong style={{ color: (stockModalData.currentWhStock - stockModalData.quantity) < 0 ? '#ef4444' : 'var(--primary)' }}>
+                                                            {stockModalData.currentWhStock - stockModalData.quantity}
+                                                        </strong>
+                                                    </span>
+                                                    {stockModalData.toWarehouseId && (
+                                                        <span>
+                                                            New in Destination: <strong style={{ color: '#10b981' }}>
+                                                                {getStockForWarehouse(stockModalData.item, stockModalData.toWarehouseId) + stockModalData.quantity}
+                                                            </strong>
+                                                        </span>
+                                                    )}
+                                                </div>
+                                            ) : (
+                                                <div style={{ fontSize: '0.875rem', color: 'var(--text-muted)', textAlign: 'right' }}>
+                                                    Resulting Stock: <strong style={{ color: 'var(--primary)' }}>
+                                                        {stockModalData.mode === 'set' ? stockModalData.quantity :
+                                                            stockModalData.mode === 'add' ? stockModalData.currentWhStock + stockModalData.quantity :
+                                                                stockModalData.currentWhStock - stockModalData.quantity}
+                                                    </strong>
+                                                </div>
+                                            )}
                                         </div>
                                     </div>
 
-                                    {/* 4. Location Input */}
-                                    <div style={{ marginBottom: '1.5rem' }}>
-                                        <label style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', marginBottom: '0.5rem', fontSize: '0.875rem' }}>
-                                            <MapPin size={13} style={{ color: '#10b981' }} /> Bin / Shelf Location <span style={{ color: 'var(--text-muted)', fontWeight: 400 }}>(optional)</span>
-                                        </label>
-                                        <input
-                                            type="text"
-                                            className="input-group"
-                                            style={{ width: '100%', padding: '0.65rem 0.75rem', background: 'var(--bg-dark)', border: '1px solid var(--border-color)', borderRadius: '0.375rem', color: 'white', fontSize: '0.95rem' }}
-                                            placeholder="e.g. Shelf A3, Bin B-12, Row 4"
-                                            value={stockModalData.location}
-                                            onChange={e => setStockModalData(prev => ({ ...prev, location: e.target.value }))}
-                                        />
-                                    </div>
+                                    {/* 4. Location Input (Hidden in Transfer Mode) */}
+                                    {stockModalData.mode !== 'transfer' && (
+                                        <div style={{ marginBottom: '1.5rem' }}>
+                                            <label style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', marginBottom: '0.5rem', fontSize: '0.875rem' }}>
+                                                <MapPin size={13} style={{ color: '#10b981' }} /> Bin / Shelf Location <span style={{ color: 'var(--text-muted)', fontWeight: 400 }}>(optional)</span>
+                                            </label>
+                                            <input
+                                                type="text"
+                                                className="input-group"
+                                                style={{ width: '100%', padding: '0.65rem 0.75rem', background: 'var(--bg-dark)', border: '1px solid var(--border-color)', borderRadius: '0.375rem', color: 'white', fontSize: '0.95rem' }}
+                                                placeholder="e.g. Shelf A3, Bin B-12, Row 4"
+                                                value={stockModalData.location}
+                                                onChange={e => setStockModalData(prev => ({ ...prev, location: e.target.value }))}
+                                            />
+                                        </div>
+                                    )}
 
                                     <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '1rem' }}>
                                         <button className="btn btn-outline" onClick={() => setShowStockModal(false)}>Cancel</button>
-                                        <button className="btn btn-primary" onClick={handleStockSave}>Update Stock</button>
+                                        <button className="btn btn-primary" onClick={handleStockSave}>
+                                            {stockModalData.mode === 'transfer' ? 'Transfer Stock' : 'Update Stock'}
+                                        </button>
                                     </div>
                                 </div>
                             ) : (

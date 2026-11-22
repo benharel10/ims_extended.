@@ -104,6 +104,7 @@ export async function POST(req: Request) {
                         quantity: item_quantity,
                         unitCost: mapping.item.cost > 0 ? mapping.item.cost : unit_cost,
                         isAutoMapped: true,
+                        internalItemId: mapping.internalItemId,
                         item: { connect: { id: mapping.internalItemId } }
                     });
                 } else {
@@ -114,6 +115,7 @@ export async function POST(req: Request) {
                         lineData.push({
                             quantity: item_quantity,
                             unitCost: dbItem.cost > 0 ? dbItem.cost : unit_cost,
+                            internalItemId: dbItem.id,
                             item: { connect: { id: dbItem.id } }
                         });
                     } else {
@@ -144,7 +146,8 @@ export async function POST(req: Request) {
         await prisma.$transaction(async (tx) => {
              // If the doc_id already exists, update the record
              const existingPo = await tx.purchaseOrder.findUnique({ 
-                 where: { poNumber: order_number } 
+                 where: { poNumber: order_number },
+                 include: { lines: true }
              });
 
              if (existingPo) {
@@ -158,6 +161,53 @@ export async function POST(req: Request) {
                      }
                  }
 
+                 // Preserve already-received quantities per line (match by internalItemId, or newItemSku, or newItemName)
+                 const usedOldLineIds = new Set<number>();
+                 const mergedLines = lineData.map((ld) => {
+                     const { internalItemId, ...prismaLine } = ld;
+                     let matchedOldLine = existingPo.lines.find(ol =>
+                         !usedOldLineIds.has(ol.id) &&
+                         ((internalItemId && ol.itemId === internalItemId) ||
+                          (prismaLine.newItemSku && ol.newItemSku === prismaLine.newItemSku) ||
+                          (prismaLine.newItemName && ol.newItemName === prismaLine.newItemName))
+                     );
+                     if (matchedOldLine) {
+                         usedOldLineIds.add(matchedOldLine.id);
+                     }
+                     const preservedReceived = matchedOldLine ? Number(matchedOldLine.received) : 0;
+                     return {
+                         ...prismaLine,
+                         received: preservedReceived
+                     };
+                 });
+
+                 // Also preserve any existing line that had received > 0 even if removed from the new webhook payload
+                 for (const ol of existingPo.lines) {
+                     if (!usedOldLineIds.has(ol.id) && Number(ol.received) > 0) {
+                         mergedLines.push({
+                             quantity: Number(ol.quantity),
+                             received: Number(ol.received),
+                             unitCost: ol.unitCost,
+                             isAutoMapped: ol.isAutoMapped,
+                             ...(ol.itemId ? { item: { connect: { id: ol.itemId } } } : {
+                                 newItemName: ol.newItemName,
+                                 newItemSku: ol.newItemSku
+                             })
+                         });
+                     }
+                 }
+
+                 const anyReceived = mergedLines.some(l => Number(l.received) > 0);
+                 const allReceived = mergedLines.length > 0 && mergedLines.every(l => Number(l.received) >= Number(l.quantity));
+                 let computedStatus = finalStatus;
+                 if (hasUnidentifiedSku) {
+                     computedStatus = 'Pending SKU Mapping';
+                 } else if (allReceived && anyReceived) {
+                     computedStatus = 'Completed';
+                 } else if (anyReceived) {
+                     computedStatus = 'Partial';
+                 }
+
                  await tx.purchaseOrder.update({
                      where: { id: existingPo.id },
                      data: {
@@ -166,15 +216,17 @@ export async function POST(req: Request) {
                          leadTimeDays: updatedLeadTime,
                          orderDate: docDate,
                          dueDate: dueDate,
-                         status: finalStatus,
+                         status: computedStatus,
                          pendingManualMapping: hasUnidentifiedSku,
+                         deliveredAt: computedStatus === 'Completed' ? (existingPo.deliveredAt ?? new Date()) : null,
                          lines: {
-                             deleteMany: {}, // Prevent orphaned lines by replacing
-                             create: lineData
+                             deleteMany: {}, // Replace lines while preserving received quantities
+                             create: mergedLines
                          }
                      }
                  });
              } else {
+                 const cleanNewLines = lineData.map(({ internalItemId, ...rest }) => rest);
                  // If not, create a new PO entry
                  await tx.purchaseOrder.create({
                      data: {
@@ -187,7 +239,7 @@ export async function POST(req: Request) {
                           status: finalStatus,
                           pendingManualMapping: hasUnidentifiedSku,
                          lines: {
-                             create: lineData
+                             create: cleanNewLines
                          }
                      }
                  });

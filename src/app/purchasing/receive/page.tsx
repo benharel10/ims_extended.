@@ -210,8 +210,9 @@ export default function ReceivePOPage() {
                                                                             placeholder="Qty"
                                                                             max={pending}
                                                                             min="0"
+                                                                            step="any"
                                                                             value={receiveQtys[line.id] || ''}
-                                                                            onChange={e => updateQty(line.id, parseInt(e.target.value))}
+                                                                            onChange={e => updateQty(line.id, parseFloat(e.target.value) || 0)}
                                                                         />
                                                                     )}
                                                                     {isComplete && <span className="text-muted">Complete</span>}

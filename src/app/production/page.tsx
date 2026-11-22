@@ -75,26 +75,26 @@ export default function ProductionPage() {
     }
 
     async function handleDeleteRun(id: number) {
-        showConfirm('Are you sure you want to delete this production run history?', async () => {
+        showConfirm('Are you sure you want to delete this production run? Deleting it will return the BOM components back to warehouse stock and deduct the finished product from inventory.', async () => {
             const res = await deleteProductionRun(id);
             if (res.success) {
                 loadData();
-                showAlert('Run history deleted', 'success');
+                showAlert('Production run deleted and stock returned to warehouse', 'success');
             } else {
-                showAlert('Failed to delete run', 'error');
+                showAlert(res.error || 'Failed to delete run', 'error');
             }
         });
     }
 
     async function handleBulkDeleteRuns() {
-        showConfirm(`Delete ${selectedRunIds.size} records?`, async () => {
+        showConfirm(`Delete ${selectedRunIds.size} production run(s)? Deleting them will return the BOM components back to warehouse stock and deduct the finished products from inventory.`, async () => {
             const res = await bulkDeleteProductionRuns(Array.from(selectedRunIds));
             if (res.success) {
                 setSelectedRunIds(new Set());
                 loadData();
-                showAlert('Records deleted', 'success');
+                showAlert('Production runs deleted and stock returned to warehouse', 'success');
             } else {
-                showAlert('Failed to delete records', 'error');
+                showAlert(res.error || 'Failed to delete records', 'error');
             }
         });
     }

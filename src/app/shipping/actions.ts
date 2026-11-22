@@ -324,52 +324,52 @@ export async function confirmArrival(id: number) {
 
             // Only deduct stock for Outbound shipments
             if (shipment.type === 'Outbound') {
+                if (!shipment.fromWarehouseId) {
+                    throw new Error('A source warehouse must be defined on the shipment before deducting stock.');
+                }
+
+                const allPkgItems = shipment.packages.flatMap(pkg => pkg.items);
+
+                // Pre-flight check: aggregate required quantity per itemId across all packages
+                const requiredByItem = new Map<number, { qty: number; sku: string }>();
+                for (const pItem of allPkgItems) {
+                    const prev = requiredByItem.get(pItem.itemId);
+                    requiredByItem.set(pItem.itemId, {
+                        qty: (prev?.qty ?? 0) + Number(pItem.quantity),
+                        sku: pItem.item.sku
+                    });
+                }
+
+                for (const [itemId, req] of requiredByItem.entries()) {
+                    const stock = await tx.itemStock.findUnique({
+                        where: { itemId_warehouseId: { itemId, warehouseId: shipment.fromWarehouseId } }
+                    });
+                    const available = Number(stock?.quantity ?? 0);
+                    if (available < req.qty) {
+                        throw new Error(`Insufficient stock for "${req.sku}" in the selected source warehouse. Required: ${req.qty}, Available: ${available}`);
+                    }
+                }
+
                 for (const pkg of shipment.packages) {
                     for (const pItem of pkg.items) {
-                        let remaining = Number(pItem.quantity);
-
-                        if (shipment.fromWarehouseId) {
-                            // Deduct from specific source warehouse
-                            const stock = await tx.itemStock.findUnique({
-                                where: { itemId_warehouseId: { itemId: pItem.itemId, warehouseId: shipment.fromWarehouseId } }
-                            });
-                            const available = Number(stock?.quantity ?? 0);
-                            if (available < Number(pItem.quantity)) {
-                                throw new Error(`Insufficient stock for "${pItem.item.sku}" in the selected warehouse.`);
-                            }
-                            await tx.itemStock.update({
-                                where: { itemId_warehouseId: { itemId: pItem.itemId, warehouseId: shipment.fromWarehouseId } },
-                                data: { quantity: { decrement: pItem.quantity } }
-                            });
-                            remaining = 0;
-                        } else {
-                            // No source warehouse — deduct greedily from any warehouse holding stock
-                            const stocks = await tx.itemStock.findMany({
-                                where: { itemId: pItem.itemId, quantity: { gt: 0 } },
-                                orderBy: { quantity: 'desc' }
-                            });
-                            for (const whStock of stocks) {
-                                if (remaining <= 0) break;
-                                const deduct = Math.min(remaining, Number(whStock.quantity));
-                                await tx.itemStock.update({
-                                    where: { itemId_warehouseId: { itemId: pItem.itemId, warehouseId: whStock.warehouseId } },
-                                    data: { quantity: { decrement: deduct } }
-                                });
-                                remaining -= deduct;
-                            }
-                            if (remaining > 0) {
-                                throw new Error(`Insufficient stock across all warehouses for "${pItem.item.sku}". Needed: ${Number(pItem.quantity)}, Available: ${Number(pItem.quantity) - remaining}`);
-                            }
-                        }
+                        await tx.itemStock.update({
+                            where: { itemId_warehouseId: { itemId: pItem.itemId, warehouseId: shipment.fromWarehouseId } },
+                            data: { quantity: { decrement: pItem.quantity } }
+                        });
 
                         // Deduct overall item currentStock (and allocatedStock if linked to SO)
-                        const currentItem = await tx.item.findUnique({ where: { id: pItem.itemId }, select: { version: true } });
+                        const currentItem = await tx.item.findUnique({ where: { id: pItem.itemId }, select: { version: true, currentStock: true, allocatedStock: true, sku: true } });
                         if (!currentItem) throw new Error('Item not found');
+                        if (Number(currentItem.currentStock) < Number(pItem.quantity)) {
+                            throw new Error(`Insufficient stock for "${currentItem.sku}". Required: ${pItem.quantity}, Available: ${currentItem.currentStock}`);
+                        }
+
+                        const newAllocated = Math.max(0, Number(currentItem.allocatedStock) - Number(pItem.quantity));
                         const occResult = await tx.item.updateMany({
                             where: { id: pItem.itemId, version: currentItem.version },
                             data: { 
                                 currentStock: { decrement: pItem.quantity }, 
-                                ...(shipment.soId && { allocatedStock: { decrement: pItem.quantity } }),
+                                ...(shipment.soId && { allocatedStock: newAllocated }),
                                 version: { increment: 1 } 
                             }
                         });
@@ -381,6 +381,19 @@ export async function confirmArrival(id: number) {
                                 where: { id: pItem.serializedItemId },
                                 data: { status: 'Sold', soldAt: new Date() }
                             });
+                        }
+
+                        // Mark SalesLine as Shipped (if linked to SO)
+                        if (shipment.soId) {
+                            const sLine = await tx.salesLine.findFirst({
+                                where: { soId: shipment.soId, itemId: pItem.itemId }
+                            });
+                            if (sLine) {
+                                await tx.salesLine.update({
+                                    where: { id: sLine.id },
+                                    data: { shipped: { increment: pItem.quantity } }
+                                });
+                            }
                         }
                     }
                 }
@@ -426,37 +439,55 @@ export async function updateShipmentStatus(id: number, status: string) {
             const isShipping = ['Draft', 'Packed'].includes(shipment.status) && ['Shipped', 'Delivered', 'Completed'].includes(status);
 
             if (shipment.type === 'Outbound' && isShipping) {
+                if (!shipment.fromWarehouseId) {
+                    throw new Error('A source warehouse must be defined on the shipment before deducting stock.');
+                }
+
+                const allPkgItems = shipment.packages.flatMap(pkg => pkg.items);
+
+                // Pre-flight check: aggregate required quantity per itemId across all packages
+                const requiredByItem = new Map<number, { qty: number; sku: string }>();
+                for (const pItem of allPkgItems) {
+                    const prev = requiredByItem.get(pItem.itemId);
+                    requiredByItem.set(pItem.itemId, {
+                        qty: (prev?.qty ?? 0) + Number(pItem.quantity),
+                        sku: pItem.item.sku
+                    });
+                }
+
+                for (const [itemId, req] of requiredByItem.entries()) {
+                    const stock = await tx.itemStock.findUnique({
+                        where: { itemId_warehouseId: { itemId, warehouseId: shipment.fromWarehouseId } }
+                    });
+                    const available = Number(stock?.quantity ?? 0);
+                    if (available < req.qty) {
+                        throw new Error(`Insufficient stock for "${req.sku}" in the selected source warehouse. Required: ${req.qty}, Available: ${available}`);
+                    }
+                }
+
                 // Deduct stock and update serial numbers!
                 for (const pkg of shipment.packages) {
                     for (const pItem of pkg.items) {
                         // 1. Deduct from fromWarehouseStock
-                        if (shipment.fromWarehouseId) {
-                            const stock = await tx.itemStock.findUnique({
-                                where: { itemId_warehouseId: { itemId: pItem.itemId, warehouseId: shipment.fromWarehouseId } }
-                            });
-                            const available = Number(stock?.quantity ?? 0);
-                            if (available < Number(pItem.quantity)) {
-                                throw new Error(`Insufficient stock for "${pItem.item.sku}" in the selected warehouse.`);
-                            }
-                            await tx.itemStock.update({
-                                where: { itemId_warehouseId: { itemId: pItem.itemId, warehouseId: shipment.fromWarehouseId } },
-                                data: { quantity: { decrement: pItem.quantity } }
-                            });
-                        }
+                        await tx.itemStock.update({
+                            where: { itemId_warehouseId: { itemId: pItem.itemId, warehouseId: shipment.fromWarehouseId } },
+                            data: { quantity: { decrement: pItem.quantity } }
+                        });
 
                         // 2. Deduct overall item currentStock (and allocatedStock)
-                        const currentItem = await tx.item.findUnique({ where: { id: pItem.itemId }, select: { version: true, currentStock: true, sku: true } });
+                        const currentItem = await tx.item.findUnique({ where: { id: pItem.itemId }, select: { version: true, currentStock: true, allocatedStock: true, sku: true } });
                         if (!currentItem) throw new Error('Item not found for concurrency check');
 
                         if (Number(currentItem.currentStock) < Number(pItem.quantity)) {
                             throw new Error(`Insufficient stock for "${currentItem.sku}". Available: ${currentItem.currentStock}, Needed: ${pItem.quantity}`);
                         }
 
+                        const newAllocated = Math.max(0, Number(currentItem.allocatedStock) - Number(pItem.quantity));
                         const occResult = await tx.item.updateMany({
                             where: { id: pItem.itemId, version: currentItem.version },
                             data: { 
                                 currentStock: { decrement: pItem.quantity }, 
-                                ...(shipment.soId && { allocatedStock: { decrement: pItem.quantity } }),
+                                ...(shipment.soId && { allocatedStock: newAllocated }),
                                 version: { increment: 1 } 
                             }
                         });
@@ -493,9 +524,10 @@ export async function updateShipmentStatus(id: number, status: string) {
         revalidatePath('/inventory');
         revalidatePath('/sales');
         return { success: true };
-    } catch (error) {
+    } catch (error: unknown) {
         await logError('shipping.updateShipmentStatus', error);
-        return { success: false, error: 'Failed to update shipment status. Please try again.' };
+        const msg = error instanceof Error ? error.message : 'Failed to update shipment status. Please try again.';
+        return { success: false, error: msg };
     }
 }
 
@@ -538,13 +570,21 @@ export async function completeTransfer(shipmentId: number) {
                 });
                 const stockMap = new Map(sourceStocks.map(s => [s.itemId, Number(s.quantity)]));
 
-                // ── Pre-flight: check ALL items have sufficient stock before moving anything ──
+                // ── Pre-flight: aggregate required quantity per itemId across ALL boxes before checking stock ──
+                const requiredByItem = new Map<number, { totalRequired: number; sku: string }>();
                 for (const pItem of allPkgItems) {
-                    const available = stockMap.get(pItem.itemId) ?? 0;
-                    if (available < Number(pItem.quantity)) {
-                        const sku = pItem.item?.sku ?? `Item #${pItem.itemId}`;
+                    const prev = requiredByItem.get(pItem.itemId);
+                    requiredByItem.set(pItem.itemId, {
+                        totalRequired: (prev?.totalRequired ?? 0) + Number(pItem.quantity),
+                        sku: pItem.item?.sku ?? `Item #${pItem.itemId}`
+                    });
+                }
+
+                for (const [itemId, req] of requiredByItem.entries()) {
+                    const available = stockMap.get(itemId) ?? 0;
+                    if (available < req.totalRequired) {
                         throw new Error(
-                            `Insufficient stock for "${sku}" in source warehouse. Available: ${available}, Required: ${pItem.quantity}`
+                            `Insufficient stock for "${req.sku}" in source warehouse. Available: ${available}, Total Required across all boxes: ${req.totalRequired}`
                         );
                     }
                 }
@@ -577,13 +617,18 @@ export async function completeTransfer(shipmentId: number) {
                             quantity: pItem.quantity
                         }
                     });
+                }
 
-                    // Bump item version so concurrent edits are detected
-                    const currentItem = await tx.item.findUnique({ where: { id: pItem.itemId }, select: { version: true } });
+                // Sync global currentStock to sum of warehouse stocks + bump item version once per unique item
+                for (const itemId of uniqueItemIds) {
+                    const allStocks = await tx.itemStock.findMany({ where: { itemId } });
+                    const totalStock = allStocks.reduce((sum, s) => sum + Number(s.quantity), 0);
+
+                    const currentItem = await tx.item.findUnique({ where: { id: itemId }, select: { version: true } });
                     if (!currentItem) throw new Error('Item not found for concurrency check');
                     const occResult = await tx.item.updateMany({
-                        where: { id: pItem.itemId, version: currentItem.version },
-                        data: { version: { increment: 1 } }
+                        where: { id: itemId, version: currentItem.version },
+                        data: { currentStock: totalStock, version: { increment: 1 } }
                     });
                     if (occResult.count === 0) throw new Error('Concurrency conflict: item was updated simultaneously. Please try again.');
                 }
@@ -825,6 +870,18 @@ export async function validateExcelTransferRows(shipmentId: number, rows: { box:
             }
         }
 
+        // Pre-calculate cumulative quantities per SKU and detect summary rows (like Box "-")
+        const hasNumberedBoxesForSku = new Set<string>();
+        for (const r of rows) {
+            const s = (r.sku || '').toString().trim().toLowerCase();
+            const b = (r.box || 'Box 1').toString().trim();
+            if (s && b !== '-' && !/^(total|sum|סה"כ|סיכום)$/i.test(b)) {
+                hasNumberedBoxesForSku.add(s);
+            }
+        }
+
+        const cumulativeRequiredBySku = new Map<string, number>();
+
         const validatedRows = rows.map((row, idx) => {
             const sku = (row.sku || '').toString().trim().toLowerCase();
             const box = (row.box || 'Box 1').toString().trim();
@@ -852,6 +909,13 @@ export async function validateExcelTransferRows(shipmentId: number, rows: { box:
                 return result;
             }
 
+            // Guard against summary rows in Excel (e.g., Box = "-" or "Total") when numbered boxes exist for the same SKU
+            if ((box === '-' || /^(total|sum|סה"כ|סיכום)$/i.test(box)) && hasNumberedBoxesForSku.has(sku)) {
+                result.valid = false;
+                result.error = 'Summary row ("-") ignored because individual boxes exist for this SKU';
+                return result;
+            }
+
             const item = itemMap.get(sku);
             if (!item) {
                 result.valid = false;
@@ -861,28 +925,34 @@ export async function validateExcelTransferRows(shipmentId: number, rows: { box:
 
             result.itemName = item.name;
 
-            // Check stock if it's a transfer
+            const prevCumulative = cumulativeRequiredBySku.get(sku) ?? 0;
+            const newCumulative = prevCumulative + qty;
+            cumulativeRequiredBySku.set(sku, newCumulative);
+
+            // Check cumulative stock across all rows in this Excel if it's a transfer
             if (shipment.type === 'Transfer' && shipment.fromWarehouseId) {
                 const sourceStockRecord = item.stocks?.find((s: any) => s.warehouseId === shipment.fromWarehouseId);
                 const stock = sourceStockRecord?.quantity ? Number(sourceStockRecord.quantity) : 0;
                 
-                if (stock < qty) {
+                if (stock < newCumulative) {
                     result.valid = false;
                     const calculatedTotalStock = item.stocks?.reduce((sum: number, s: any) => sum + (Number(s.quantity) || 0), 0) || 0;
                     
-                    if (calculatedTotalStock >= qty) {
+                    if (calculatedTotalStock >= newCumulative) {
                         const otherLocations = item.stocks
                             ?.filter((s: any) => Number(s.quantity) > 0 && s.warehouseId !== shipment.fromWarehouseId)
                             .map((s: any) => `${s.warehouse?.name}: ${Number(s.quantity)}`)
                             .join(', ');
                             
                         if (otherLocations) {
-                            result.error = `Stock is in a different warehouse! (Available here: ${stock}, but found ${otherLocations})`;
+                            result.error = `Stock is in a different warehouse! (Available here: ${stock}, Cumulative needed: ${newCumulative}, found ${otherLocations})`;
                         } else {
-                            result.error = `Insufficient stock in this warehouse (Available: ${stock}, Global Total: ${calculatedTotalStock})`;
+                            result.error = `Insufficient stock in this warehouse (Available: ${stock}, Cumulative needed: ${newCumulative}, Global Total: ${calculatedTotalStock})`;
                         }
                     } else {
-                        result.error = `Insufficient stock (Available: ${stock})`;
+                        result.error = prevCumulative > 0
+                            ? `Insufficient stock for cumulative quantity across boxes (Available: ${stock}, Cumulative needed: ${newCumulative})`
+                            : `Insufficient stock (Available: ${stock}, Needed: ${qty})`;
                     }
                 }
             }

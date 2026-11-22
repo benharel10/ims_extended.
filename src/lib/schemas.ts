@@ -116,7 +116,7 @@ export const CreateShipmentSchema = z.object({
     carrier: z.string().trim().max(100).optional(),
     trackingNo: z.string().trim().max(100).optional(),
     type: z.enum(SHIP_TYPES).optional(),
-    fromWarehouseId: z.number().int().positive().optional(),
+    fromWarehouseId: z.number().int().positive('Source warehouse is required'),
     toWarehouseId: z.number().int().positive().optional(),
 }).refine(d => {
     if (d.type === 'Transfer') return d.fromWarehouseId && d.toWarehouseId;

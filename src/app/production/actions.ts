@@ -450,9 +450,18 @@ export async function updateProductionRun(runId: number, newQuantity: number) {
                 });
                 if (occResult.count === 0) throw new Error('Concurrency conflict: stock was updated simultaneously. Please try again.');
             } else {
-                // Reducing — return components to their first available warehouse, or general.
-                // It is hard to know exactly which warehouse to return to. We will put it in the default/first one, or toWarehouse
+                // Reducing — verify destination warehouse still holds enough finished goods before deducting
                 const removeQty = Math.abs(diff);
+                const finishedStock = await tx.itemStock.findUnique({
+                    where: { itemId_warehouseId: { itemId: run.itemId, warehouseId: run.toWarehouseId } }
+                });
+                const availableFinished = finishedStock ? Number(finishedStock.quantity) : 0;
+                if (availableFinished < removeQty) {
+                    throw new Error(
+                        `Cannot reduce production run by ${removeQty}: destination warehouse only has ${availableFinished} unit(s) in stock.`
+                    );
+                }
+
                 await tx.itemStock.update({
                     where: { itemId_warehouseId: { itemId: run.itemId, warehouseId: run.toWarehouseId } },
                     data: { quantity: { decrement: removeQty } }
@@ -509,18 +518,82 @@ export async function updateProductionRun(runId: number, newQuantity: number) {
     }
 }
 
-// ─── Delete Production Runs ───────────────────────────────────────────────────
+// ─── Delete Production Runs (reverses stock movements transactionally) ─────────
+
+async function reverseAndDeleteProductionRunTx(tx: any, runId: number) {
+    const run = await tx.productionRun.findUnique({
+        where: { id: runId },
+        include: { item: true }
+    });
+    if (!run) throw new Error(`Production run #${runId} not found`);
+
+    const removeQty = Number(run.quantity);
+    if (removeQty > 0 && run.toWarehouseId) {
+        const bom = await tx.bOM.findMany({
+            where: { parentId: run.itemId, deletedAt: null }
+        });
+
+        // 1. Verify and deduct finished product from destination warehouse (never allow negative stock)
+        const finishedStock = await tx.itemStock.findUnique({
+            where: { itemId_warehouseId: { itemId: run.itemId, warehouseId: run.toWarehouseId } }
+        });
+        const availableFinished = finishedStock ? Number(finishedStock.quantity) : 0;
+        if (availableFinished < removeQty) {
+            throw new Error(
+                `Cannot delete production run #${runId}: destination warehouse only has ${availableFinished} unit(s) of "${run.item?.sku ?? run.itemId}" in stock, but ${removeQty} unit(s) are needed to reverse this run.`
+            );
+        }
+
+        await tx.itemStock.update({
+            where: { id: finishedStock!.id },
+            data: { quantity: { decrement: removeQty } }
+        });
+
+        // Recalculate parent global stock from its warehouse stocks
+        const parentStocks = await tx.itemStock.findMany({ where: { itemId: run.itemId } });
+        const parentTotal = parentStocks.reduce((sum: number, s: any) => sum + Number(s.quantity), 0);
+        await tx.item.update({
+            where: { id: run.itemId },
+            data: { currentStock: parentTotal, version: { increment: 1 } }
+        });
+
+        // 2. Return BOM components to the warehouse
+        for (const line of bom) {
+            const returning = Number(line.quantity) * removeQty;
+            await tx.itemStock.upsert({
+                where: { itemId_warehouseId: { itemId: line.childId, warehouseId: run.toWarehouseId } },
+                update: { quantity: { increment: returning } },
+                create: { itemId: line.childId, warehouseId: run.toWarehouseId, quantity: returning }
+            });
+
+            const childStocks = await tx.itemStock.findMany({ where: { itemId: line.childId } });
+            const childTotal = childStocks.reduce((sum: number, s: any) => sum + Number(s.quantity), 0);
+            await tx.item.update({
+                where: { id: line.childId },
+                data: { currentStock: childTotal, version: { increment: 1 } }
+            });
+        }
+    }
+
+    await tx.productionRun.delete({ where: { id: runId } });
+}
 
 export async function deleteProductionRun(runId: number) {
     try {
         const session = await getSession();
         if (session?.user?.role !== 'Admin') return { success: false, error: 'Unauthorized — Admin only' };
-        await prisma.productionRun.delete({ where: { id: runId } });
+
+        await prisma.$transaction(async (tx) => {
+            await reverseAndDeleteProductionRunTx(tx, runId);
+        });
+
         revalidatePath('/production');
+        revalidatePath('/inventory');
         return { success: true };
-    } catch (error) {
+    } catch (error: unknown) {
         await logError('deleteProductionRun', error);
-        return { success: false, error: 'Failed to delete production run. Please try again.' };
+        const msg = error instanceof Error ? error.message : 'Failed to delete production run. Please try again.';
+        return { success: false, error: msg };
     }
 }
 
@@ -528,12 +601,20 @@ export async function bulkDeleteProductionRuns(ids: number[]) {
     try {
         const session = await getSession();
         if (session?.user?.role !== 'Admin') return { success: false, error: 'Unauthorized — Admin only' };
-        await prisma.productionRun.deleteMany({ where: { id: { in: ids } } });
+
+        await prisma.$transaction(async (tx) => {
+            for (const runId of ids) {
+                await reverseAndDeleteProductionRunTx(tx, runId);
+            }
+        });
+
         revalidatePath('/production');
+        revalidatePath('/inventory');
         return { success: true };
-    } catch (error) {
+    } catch (error: unknown) {
         await logError('bulkDeleteProductionRuns', error);
-        return { success: false, error: 'Failed to delete production runs. Please try again.' };
+        const msg = error instanceof Error ? error.message : 'Failed to delete production runs. Please try again.';
+        return { success: false, error: msg };
     }
 }
 

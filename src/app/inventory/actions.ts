@@ -96,16 +96,6 @@ export async function getItems(
         const session = await getSession();
         const isAdmin = session?.user?.role === 'Admin';
 
-        // Auto-heal negative stock values in the database
-        await prisma.item.updateMany({
-            where: { currentStock: { lt: 0 } },
-            data: { currentStock: 0 }
-        });
-        await prisma.itemStock.updateMany({
-            where: { quantity: { lt: 0 } },
-            data: { quantity: 0 }
-        });
-
         const skip = (page - 1) * limit;
 
         const where: any = { ...ACTIVE };
@@ -413,6 +403,117 @@ export async function updateStock(id: number, quantity: number, warehouseId?: nu
     }
 }
 
+export async function transferItemStock(
+    itemId: number,
+    fromWarehouseId: number,
+    toWarehouseId: number,
+    quantity: number
+) {
+    try {
+        const session = await getSession();
+        if (!session?.user) return { success: false, error: 'Unauthorized' };
+        if (!fromWarehouseId || !toWarehouseId) {
+            return { success: false, error: 'Please select both source and destination warehouses' };
+        }
+        if (fromWarehouseId === toWarehouseId) {
+            return { success: false, error: 'Source and destination warehouses must be different' };
+        }
+        if (isNaN(quantity) || quantity <= 0) {
+            return { success: false, error: 'Transfer quantity must be greater than 0' };
+        }
+
+        const auditDetails = await prisma.$transaction(async (tx) => {
+            const [item, fromWh, toWh, sourceStock, destStock] = await Promise.all([
+                tx.item.findUnique({ where: { id: itemId }, select: { id: true, sku: true, version: true } }),
+                tx.warehouse.findUnique({ where: { id: fromWarehouseId }, select: { id: true, name: true } }),
+                tx.warehouse.findUnique({ where: { id: toWarehouseId }, select: { id: true, name: true } }),
+                tx.itemStock.findUnique({ where: { itemId_warehouseId: { itemId, warehouseId: fromWarehouseId } } }),
+                tx.itemStock.findUnique({ where: { itemId_warehouseId: { itemId, warehouseId: toWarehouseId } } })
+            ]);
+
+            if (!item) throw new Error('Item not found');
+            if (!fromWh || !toWh) throw new Error('Warehouse not found');
+
+            const available = Number(sourceStock?.quantity || 0);
+            if (available < quantity) {
+                throw new Error(`Insufficient stock in ${fromWh.name} (Available: ${available}, Requested: ${quantity})`);
+            }
+
+            const newSourceQty = available - quantity;
+            const oldDestQty = Number(destStock?.quantity || 0);
+            const newDestQty = oldDestQty + quantity;
+
+            await tx.itemStock.update({
+                where: { itemId_warehouseId: { itemId, warehouseId: fromWarehouseId } },
+                data: { quantity: { decrement: quantity } }
+            });
+
+            await tx.itemStock.upsert({
+                where: { itemId_warehouseId: { itemId, warehouseId: toWarehouseId } },
+                update: { quantity: { increment: quantity } },
+                create: { itemId, warehouseId: toWarehouseId, quantity }
+            });
+
+            const allStocks = await tx.itemStock.findMany({ where: { itemId } });
+            const totalStock = allStocks.reduce((sum, s) => sum + Number(s.quantity), 0);
+
+            const occResult = await tx.item.updateMany({
+                where: { id: itemId, version: item.version },
+                data: { currentStock: totalStock, version: { increment: 1 } }
+            });
+            if (occResult.count === 0) {
+                throw new Error('Concurrency conflict: stock was updated simultaneously. Please try again.');
+            }
+
+            // Record a completed Transfer shipment so Shipping / Transfers history stays in sync
+            const shipmentNo = `SH-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`;
+            await tx.shipment.create({
+                data: {
+                    shipmentNo,
+                    type: 'Transfer',
+                    fromWarehouseId,
+                    toWarehouseId,
+                    carrier: 'Quick Transfer',
+                    trackingNo: 'N/A',
+                    status: 'Completed',
+                    receiveDate: new Date(),
+                    packages: {
+                        create: {
+                            type: 'Box',
+                            trackingNo: '1',
+                            items: {
+                                create: {
+                                    itemId,
+                                    quantity
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+
+            return {
+                shipmentNo,
+                fromWarehouse: fromWh.name,
+                toWarehouse: toWh.name,
+                quantity,
+                newSourceStock: newSourceQty,
+                newDestStock: newDestQty
+            };
+        });
+
+        await logAudit(session.user.id, 'TRANSFER_STOCK', 'Item', itemId, auditDetails);
+
+        revalidatePath('/inventory');
+        revalidatePath('/shipping');
+        return { success: true };
+    } catch (error: unknown) {
+        await logError('transferItemStock', error);
+        const msg = error instanceof Error ? error.message : 'Failed to transfer stock. Please try again.';
+        return { success: false, error: msg };
+    }
+}
+
 export async function updateItemCost(id: number, newCost: number) {
     try {
         const session = await getSession();
@@ -649,18 +750,23 @@ export async function importItems(itemsData: ImportItemData[]) {
                     created++;
                 }
 
-                // Link to Warehouse if specified — clear any stale entries first so we don't end up with duplicate locations
+                // Link to Warehouse if specified — upsert only the target warehouse and recalculate global currentStock
                 if (row.warehouse?.trim()) {
                     const allWarehouses = await prisma.warehouse.findMany();
                     const warehouse = allWarehouses.find(
                         w => w.name.toLowerCase() === row.warehouse!.toLowerCase()
                     );
-                    if (warehouse && (row.currentStock ?? 0) > 0) {
-                        // Remove old ItemStock records for this item so we start clean
-                        await prisma.itemStock.deleteMany({ where: { itemId: item.id } });
-                        // Insert the single authoritative warehouse entry from the spreadsheet
-                        await prisma.itemStock.create({
-                            data: { itemId: item.id, warehouseId: warehouse.id, quantity: row.currentStock ?? Number(item.currentStock) }
+                    if (warehouse && row.currentStock !== undefined) {
+                        await prisma.itemStock.upsert({
+                            where: { itemId_warehouseId: { itemId: item.id, warehouseId: warehouse.id } },
+                            update: { quantity: row.currentStock },
+                            create: { itemId: item.id, warehouseId: warehouse.id, quantity: row.currentStock }
+                        });
+                        const allStocks = await prisma.itemStock.findMany({ where: { itemId: item.id } });
+                        const totalStock = allStocks.reduce((sum, s) => sum + Number(s.quantity), 0);
+                        await prisma.item.update({
+                            where: { id: item.id },
+                            data: { currentStock: totalStock }
                         });
                     } else if (!warehouse) {
                         errors.push(`Warning: Warehouse "${row.warehouse}" not found for SKU ${row.sku}. Stock stored as legacy field only.`);
