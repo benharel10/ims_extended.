@@ -1,6 +1,7 @@
 'use server'
 
 import { prisma } from '@/lib/prisma';
+import { Prisma } from '@prisma/client';
 import { getSession } from '@/lib/auth';
 import { revalidatePath } from 'next/cache';
 import { logError } from '@/lib/errorLogger';
@@ -8,6 +9,19 @@ import { RunProductionSchema, SaveBOMSchema, parseSchema } from '@/lib/schemas';
 
 /** Filter active (non-soft-deleted) rows */
 const ACTIVE_BOM = { deletedAt: null };
+
+/**
+ * The components a production run consumed per unit.
+ * Uses the snapshot saved with the run; runs created before snapshots existed fall back to the current BOM.
+ */
+async function getRunRecipe(tx: Prisma.TransactionClient, runId: number, parentId: number): Promise<{ childId: number; quantity: number }[]> {
+    const snapshot = await tx.productionRunComponent.findMany({ where: { runId } });
+    if (snapshot.length > 0) {
+        return snapshot.map(c => ({ childId: c.itemId, quantity: Number(c.qtyPerUnit) }));
+    }
+    const bom = await tx.bOM.findMany({ where: { parentId, deletedAt: null } });
+    return bom.map(b => ({ childId: b.childId, quantity: Number(b.quantity) }));
+}
 
 export async function getWarehouses() {
     try {
@@ -309,6 +323,11 @@ export async function runProduction(parentId: number, quantity: number, serialNu
                 data: { itemId: parentId, quantity, status: 'Completed', toWarehouseId }
             });
 
+            // Snapshot the BOM used, so later edits/deletes reverse exactly this recipe
+            await tx.productionRunComponent.createMany({
+                data: bom.map(line => ({ runId: run.id, itemId: line.childId, qtyPerUnit: line.quantity }))
+            });
+
             // 7. Register serial numbers
             if (parentItem?.isSerialized) {
                 for (const sn of serialNumbers) {
@@ -391,9 +410,7 @@ export async function updateProductionRun(runId: number, newQuantity: number) {
                 throw new Error('Legacy production run cannot be altered because destination warehouse is missing.');
             }
 
-            const bom = await tx.bOM.findMany({
-                where: { parentId: run.itemId, deletedAt: null }
-            });
+            const bom = await getRunRecipe(tx, run.id, run.itemId);
             if (bom.length === 0) throw new Error('BOM missing — cannot adjust stock safely');
 
             if (diff > 0) {
@@ -529,9 +546,7 @@ async function reverseAndDeleteProductionRunTx(tx: any, runId: number) {
 
     const removeQty = Number(run.quantity);
     if (removeQty > 0 && run.toWarehouseId) {
-        const bom = await tx.bOM.findMany({
-            where: { parentId: run.itemId, deletedAt: null }
-        });
+        const bom = await getRunRecipe(tx, run.id, run.itemId);
 
         // 1. Verify and deduct finished product from destination warehouse (never allow negative stock)
         const finishedStock = await tx.itemStock.findUnique({

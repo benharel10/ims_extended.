@@ -19,7 +19,7 @@ async function checkAdmin() {
 // ─── Validation helpers ───────────────────────────────────────────────────────
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-const VALID_ROLES = ['Admin', 'Manager', 'Warehouse'];
+const VALID_ROLES = ['Admin', 'Warehouse']; // 'Warehouse' is the regular user role
 
 // ─── Read ─────────────────────────────────────────────────────────────────────
 

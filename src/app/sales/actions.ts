@@ -1,6 +1,7 @@
 'use server'
 
 import { prisma } from '@/lib/prisma';
+import { Prisma } from '@prisma/client';
 import { revalidatePath } from 'next/cache';
 import { getSession } from '@/lib/auth';
 import { logError } from '@/lib/errorLogger';
@@ -67,7 +68,8 @@ export async function getSellableItems() {
                 currentStock: true,
                 price: true,
                 brand: true,
-                isSerialized: true
+                isSerialized: true,
+                stocks: { select: { warehouseId: true, quantity: true } }
             },
             orderBy: { name: 'asc' }
         });
@@ -77,7 +79,8 @@ export async function getSellableItems() {
             data: items.map(item => ({
                 ...item,
                 currentStock: Number(item.currentStock),
-                price: Number(item.price)
+                price: Number(item.price),
+                stocks: item.stocks.map(s => ({ warehouseId: s.warehouseId, quantity: Number(s.quantity) }))
             }))
         };
     } catch (error) {
@@ -320,77 +323,12 @@ export async function updateSalesOrderStatus(id: number, status: string) {
                 await tx.salesOrder.update({ where: { id }, data: { isAllocated: false } });
             }
 
-            // If the user manually marks the SO as Completed, deduct whatever hasn't been shipped yet
+            // Marking an SO Completed must not move stock by itself: remaining quantities
+            // have to go through supplySOItems so the user picks the source warehouse.
             if (status === 'Completed' && currentOrder.status !== 'Completed') {
-                // Pre-flight check: aggregate remaining quantities by itemId across all lines
-                const requiredByItem = new Map<number, number>();
-                for (const line of currentOrder.lines) {
-                    const rem = Number(line.quantity) - Number(line.shipped);
-                    if (rem > 0) {
-                        requiredByItem.set(line.itemId, (requiredByItem.get(line.itemId) ?? 0) + rem);
-                    }
-                }
-
-                for (const [itemId, totalNeeded] of requiredByItem.entries()) {
-                    const itemRec = await tx.item.findUnique({ where: { id: itemId }, select: { sku: true, currentStock: true } });
-                    const stocks = await tx.itemStock.findMany({ where: { itemId, quantity: { gt: 0 } } });
-                    const whAvailable = stocks.reduce((sum, s) => sum + Number(s.quantity), 0);
-                    const globalAvail = Number(itemRec?.currentStock ?? 0);
-                    const available = Math.min(globalAvail, whAvailable);
-                    if (available < totalNeeded) {
-                        throw new Error(`Insufficient stock for "${itemRec?.sku ?? itemId}". Available: ${available}, Needed: ${totalNeeded}`);
-                    }
-                }
-
-                for (const line of currentOrder.lines) {
-                    const remainingToDeduct = Number(line.quantity) - Number(line.shipped);
-
-                    if (remainingToDeduct > 0) {
-                        // 1. Deduct overall stock
-                        const currentItem = await tx.item.findUnique({ where: { id: line.itemId }, select: { version: true, currentStock: true, allocatedStock: true, sku: true } });
-                        if (!currentItem) throw new Error(`Item not found for concurrency check`);
-
-                        if (Number(currentItem.currentStock) < remainingToDeduct) {
-                            throw new Error(`Insufficient stock for "${currentItem.sku}". Available: ${currentItem.currentStock}, Needed: ${remainingToDeduct}`);
-                        }
-
-                        const newAlloc = Math.max(0, Number(currentItem.allocatedStock) - remainingToDeduct);
-                        const occResult = await tx.item.updateMany({
-                            where: { id: line.itemId, version: currentItem.version },
-                            data: { 
-                                currentStock: { decrement: remainingToDeduct }, 
-                                ...(currentOrder.isAllocated && { allocatedStock: newAlloc }),
-                                version: { increment: 1 } 
-                            }
-                        });
-                        if (occResult.count === 0) throw new Error('Concurrency conflict: stock was updated simultaneously. Please try again.');
-
-                        // 2. Deduct from whichever warehouses have it
-                        let remainingWhDeduct = remainingToDeduct;
-                        const stocks = await tx.itemStock.findMany({
-                            where: { itemId: line.itemId, quantity: { gt: 0 } },
-                            orderBy: { quantity: 'desc' },
-                        });
-                        for (const stock of stocks) {
-                            if (remainingWhDeduct <= 0) break;
-                            const qtyInStock = Number(stock.quantity);
-                            const ded = Math.min(qtyInStock, remainingWhDeduct);
-                            await tx.itemStock.update({
-                                where: { id: stock.id },
-                                data: { quantity: { decrement: ded } }
-                            });
-                            remainingWhDeduct -= ded;
-                        }
-                        if (remainingWhDeduct > 0) {
-                            throw new Error(`Insufficient warehouse stock for "${currentItem.sku}". Missing: ${remainingWhDeduct}`);
-                        }
-
-                        // 3. Update shipped quantity so it's not double-deducted
-                        await tx.salesLine.update({
-                            where: { id: line.id },
-                            data: { shipped: line.quantity }
-                        });
-                    }
+                const hasPending = currentOrder.lines.some(l => Number(l.quantity) - Number(l.shipped) > 0);
+                if (hasPending) {
+                    throw new Error('This order still has unsupplied quantities. Use "Supply" and choose the source warehouse.');
                 }
             }
 
@@ -447,15 +385,40 @@ export async function updateSalesOrderStatus(id: number, status: string) {
     }
 }
 
+/**
+ * Deducts `qty` of an item from one specific warehouse inside a transaction.
+ * Throws if the warehouse doesn't hold enough, so stock never goes negative.
+ */
+async function deductFromWarehouse(
+    tx: Prisma.TransactionClient,
+    itemId: number,
+    warehouseId: number,
+    qty: number,
+    sku: string,
+    warehouseName: string
+) {
+    const stock = await tx.itemStock.findUnique({ where: { itemId_warehouseId: { itemId, warehouseId } } });
+    const available = Number(stock?.quantity ?? 0);
+    if (!stock || available < qty) {
+        throw new Error(`Insufficient stock for "${sku}" in ${warehouseName}. Available: ${available}, Needed: ${qty}`);
+    }
+    await tx.itemStock.update({
+        where: { id: stock.id },
+        data: { quantity: { decrement: qty } }
+    });
+}
+
 // ─── Supply/Ship Items (Partial Fulfillment) ───────────────────────────────────
 
 export async function supplySOItems(
     soId: number,
-    items: { lineId: number; qty: number }[]
+    items: { lineId: number; qty: number }[],
+    warehouseId: number
 ) {
     try {
         const session = await getSession();
         if (!session?.user) return { success: false, error: 'Unauthorized' };
+        if (!warehouseId || warehouseId <= 0) return { success: false, error: 'Select the warehouse the items are supplied from' };
         if (items.every(i => i.qty <= 0)) return { success: false, error: 'At least one item with a positive quantity is required' };
 
         await prisma.$transaction(async (tx) => {
@@ -466,6 +429,9 @@ export async function supplySOItems(
             if (!order) throw new Error('Sales order not found');
             if (order.status === 'Cancelled') throw new Error('Cannot supply a cancelled order');
             if (order.status === 'Draft') throw new Error('Order must be Confirmed before supplying');
+
+            const warehouse = await tx.warehouse.findUnique({ where: { id: warehouseId }, select: { name: true } });
+            if (!warehouse) throw new Error('Source warehouse not found');
 
             let allCompleted = true;
 
@@ -479,13 +445,11 @@ export async function supplySOItems(
             }
 
             for (const [itemId, totalNeeded] of requiredByItem.entries()) {
-                const itemRec = await tx.item.findUnique({ where: { id: itemId }, select: { sku: true, currentStock: true } });
-                const stocks = await tx.itemStock.findMany({ where: { itemId, quantity: { gt: 0 } } });
-                const whAvailable = stocks.reduce((sum, s) => sum + Number(s.quantity), 0);
-                const globalAvail = Number(itemRec?.currentStock ?? 0);
-                const available = Math.min(globalAvail, whAvailable);
+                const itemRec = await tx.item.findUnique({ where: { id: itemId }, select: { sku: true } });
+                const stock = await tx.itemStock.findUnique({ where: { itemId_warehouseId: { itemId, warehouseId } } });
+                const available = Number(stock?.quantity ?? 0);
                 if (available < totalNeeded) {
-                    throw new Error(`Insufficient stock for "${itemRec?.sku ?? itemId}". Available: ${available}, Needed: ${totalNeeded}`);
+                    throw new Error(`Insufficient stock for "${itemRec?.sku ?? itemId}" in ${warehouse.name}. Available: ${available}, Needed: ${totalNeeded}`);
                 }
             }
 
@@ -517,25 +481,8 @@ export async function supplySOItems(
                 });
                 if (occResult.count === 0) throw new Error('Concurrency conflict: item was updated simultaneously. Please try again.');
 
-                // 2. Deduct from whichever warehouses have it (largest quantity first)
-                let remainingWhDeduct = req.qty;
-                const stocks = await tx.itemStock.findMany({
-                    where: { itemId: line.itemId, quantity: { gt: 0 } },
-                    orderBy: { quantity: 'desc' },
-                });
-                for (const stock of stocks) {
-                    if (remainingWhDeduct <= 0) break;
-                    const qtyInStock = Number(stock.quantity);
-                    const ded = Math.min(qtyInStock, remainingWhDeduct);
-                    await tx.itemStock.update({
-                        where: { id: stock.id },
-                        data: { quantity: { decrement: ded } }
-                    });
-                    remainingWhDeduct -= ded;
-                }
-                if (remainingWhDeduct > 0) {
-                    throw new Error(`Insufficient warehouse stock for "${currentItem.sku}". Missing: ${remainingWhDeduct}`);
-                }
+                // 2. Deduct from the selected warehouse only
+                await deductFromWarehouse(tx, line.itemId, warehouseId, req.qty, currentItem.sku, warehouse.name);
 
                 // 3. Update shipped quantity on the line
                 await tx.salesLine.update({
@@ -573,7 +520,7 @@ export async function supplySOItems(
                     action: 'SUPPLY_SO_ITEMS',
                     entity: 'SalesOrder',
                     entityId: soId,
-                    details: JSON.stringify({ itemsSupplied: items.length, status: newStatus })
+                    details: JSON.stringify({ itemsSupplied: items.length, status: newStatus, warehouseId, warehouseName: warehouse.name })
                 }
             });
         }, {
@@ -805,7 +752,7 @@ export async function autoProcureMissingRequirements(orderId: number) {
     }
 }
 
-export async function updateSalesLineShippedQty(lineId: number, newShipped: number) {
+export async function updateSalesLineShippedQty(lineId: number, newShipped: number, warehouseId?: number) {
     try {
         const session = await getSession();
         if (session?.user?.role !== 'Admin') return { success: false, error: 'Unauthorized — Admin only' };
@@ -831,36 +778,15 @@ export async function updateSalesLineShippedQty(lineId: number, newShipped: numb
             if (newShipped > oldShipped) {
                 const diff = newShipped - oldShipped;
 
+                if (!warehouseId) throw new Error('Select the warehouse the extra quantity is supplied from');
+                const warehouse = await tx.warehouse.findUnique({ where: { id: warehouseId }, select: { name: true } });
+                if (!warehouse) throw new Error('Source warehouse not found');
+
                 const currentItem = await tx.item.findUnique({ where: { id: line.itemId }, select: { version: true, currentStock: true, allocatedStock: true, sku: true } });
                 if (!currentItem) throw new Error(`Item not found for concurrency check`);
 
-                const stocks = await tx.itemStock.findMany({
-                    where: { itemId: line.itemId, quantity: { gt: 0 } },
-                    orderBy: { quantity: 'desc' }
-                });
-                const whAvailable = stocks.reduce((sum, s) => sum + Number(s.quantity), 0);
-                const globalAvail = Number(currentItem.currentStock);
-                const available = Math.min(globalAvail, whAvailable);
-
-                if (available < diff) {
-                    throw new Error(`Insufficient stock for "${currentItem.sku}". Available: ${available}, Needed: ${diff}`);
-                }
-
-                // 1. Deduct from warehouses (largest quantity first)
-                let remainingWhDeduct = diff;
-                for (const stock of stocks) {
-                    if (remainingWhDeduct <= 0) break;
-                    const qtyInStock = Number(stock.quantity);
-                    const ded = Math.min(qtyInStock, remainingWhDeduct);
-                    await tx.itemStock.update({
-                        where: { id: stock.id },
-                        data: { quantity: { decrement: ded } }
-                    });
-                    remainingWhDeduct -= ded;
-                }
-                if (remainingWhDeduct > 0) {
-                    throw new Error(`Insufficient warehouse stock for "${currentItem.sku}". Missing: ${remainingWhDeduct}`);
-                }
+                // 1. Deduct from the selected warehouse only
+                await deductFromWarehouse(tx, line.itemId, warehouseId, diff, currentItem.sku, warehouse.name);
 
                 // 2. Deduct overall currentStock and decrement allocatedStock
                 const newAllocatedStock = Math.max(0, Number(currentItem.allocatedStock) - diff);
@@ -922,7 +848,7 @@ export async function updateSalesLineShippedQty(lineId: number, newShipped: numb
                     action: 'UPDATE_LINE_SHIPPED_QTY',
                     entity: 'SalesOrder',
                     entityId: line.soId,
-                    details: JSON.stringify({ lineId, oldShipped, newShipped, newStatus })
+                    details: JSON.stringify({ lineId, oldShipped, newShipped, newStatus, warehouseId: newShipped > oldShipped ? warehouseId : undefined })
                 }
             });
         }, {

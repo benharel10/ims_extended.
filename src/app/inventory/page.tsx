@@ -1237,7 +1237,9 @@ export default function InventoryPage() {
                                                     </td>
 
                                                     <td style={{ padding: '1rem' }} className="group" data-label="Cost">
-                                                        {editingCostId === item.id ? (
+                                                        {!isAdmin ? (
+                                                            <span style={{ color: 'var(--text-muted)' }}>—</span>
+                                                        ) : editingCostId === item.id ? (
                                                             <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
                                                                 <span style={{ color: 'var(--text-muted)' }}>$</span>
                                                                 <input
@@ -1538,6 +1540,7 @@ export default function InventoryPage() {
                                 </div>
 
                                 <div className="grid-cols-3" style={{ gap: '1rem', marginBottom: '1.5rem' }}>
+                                    {(isAdmin || !isEditing) && (
                                     <div>
                                         <label style={{ display: 'block', marginBottom: '0.5rem', fontSize: '0.875rem' }}>Cost</label>
                                         <input
@@ -1549,6 +1552,7 @@ export default function InventoryPage() {
                                             style={{ width: '100%', padding: '0.5rem', background: 'var(--bg-dark)', border: '1px solid var(--border-color)', borderRadius: '0.375rem', color: 'white' }}
                                         />
                                     </div>
+                                    )}
                                     <div>
                                         <label style={{ display: 'block', marginBottom: '0.5rem', fontSize: '0.875rem' }}>Price</label>
                                         <input

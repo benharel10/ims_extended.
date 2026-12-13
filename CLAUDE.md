@@ -25,11 +25,11 @@ finance and reports. UI is English, dark theme.
 - `src/app/<module>/actions.ts` – the module's server actions (all business logic lives here)
 - `src/app/actions.ts` – dashboard stats / recent activity; `src/app/auth/actions.ts` – login/logout
 - `src/app/api/webhooks/icount/route.ts` – iCount webhook: creates POs from iCount `doctype=po` documents, maps SKUs via `ExternalMapping`, unmapped lines land in `/purchasing/mapper`
-- `src/lib/` – `auth.ts` (session), `prisma.ts` (singleton client), `schemas.ts` (Zod + `parseSchema`), `errorLogger.ts` (`logError` → `SystemError` table, sanitized), `rateLimiter.ts`, `icount.ts` (**mock** – invoice creation is simulated)
+- `src/lib/` – `auth.ts` (session), `prisma.ts` (singleton client), `schemas.ts` (Zod + `parseSchema`), `errorLogger.ts` (`logError` → `SystemError` table, sanitized), `rateLimiter.ts`, `icount.ts` (**mock** – invoice creation is simulated; not used by the business)
 - `src/components/` – `SystemProvider` (user context + `showAlert` / `showConfirm`), `Sidebar`, `BottomNav` (mobile), `AppHeader`
-- `src/middleware.ts` – redirects to `/login` when there is no `session` cookie; refreshes the cookie
+- `src/middleware.ts` – verifies the session JWT and redirects to `/login` when it is missing or invalid; refreshes the cookie
 - `prisma/schema.prisma` – source of truth for the data model
-- Root-level `*.ts` / `*.mjs` files, `scripts/` and `scratch/` are one-off maintenance/debug scripts that connect to whatever DB `DATABASE_URL` points to (often production). Don't run them without explicit permission. Root `*.txt` files are old command output.
+- Root-level `*.ts` / `*.mjs` files, `scripts/` and `scratch/` are one-off maintenance/debug scripts the owner doesn't use that connect to whatever DB `DATABASE_URL` points to (often production). Don't run them without explicit permission. Root `*.txt` files are old command output.
 
 ## Domain model (key points)
 - **Stock is stored twice:** per-warehouse `ItemStock.quantity` and the aggregate `Item.currentStock`. Every stock change must update both in the same `prisma.$transaction`, and `currentStock` should equal the sum of the item's `ItemStock` rows. `reconcile-stock.ts` / `check-stock-sync.ts` exist because they have drifted before.
@@ -48,7 +48,7 @@ Every flow below writes both `ItemStock` and `Item.currentStock` inside one tran
 
 **Purchasing (stock in)**
 - POs are created three ways: manually (`createEmptyPO` + `addPOLine` on `/purchasing/[id]`), from the low-stock list (`generatePurchaseOrder`, supplier "General Supplier"), automatically from a sales order (`autoProcureMissingRequirements`, one Draft PO per `Item.brand`, linked via `salesOrderId`), or by the **iCount webhook**.
-- iCount webhook (`doctype=po`): PO number = iCount `docnum`. SKUs are resolved via `ExternalMapping`, then by exact internal SKU; anything else becomes an "ad-hoc" line (`newItemSku` / `newItemName`, `itemId = null`) and the PO gets status `Pending SKU Mapping`, otherwise `Synced`. Re-sending the same document replaces its lines but keeps the received quantities.
+- iCount webhook (`doctype=po`): PO number = iCount `docnum`. The due date is read from the first non-empty field among `delivery_date`, `delivery_time`, `due_date`, `duedate`, `supply_date`… (or any field whose name contains due/deliver/supply). It accepts ISO, day-first (`25/12/2026`) and `YYYYMMDD` dates. Every webhook writes an `ICountSyncLog` row (action `Webhook`) listing the payload's field names and the due date it found. SKUs are resolved via `ExternalMapping`, then by exact internal SKU; anything else becomes an "ad-hoc" line (`newItemSku` / `newItemName`, `itemId = null`) and the PO gets status `Pending SKU Mapping`, otherwise `Synced`. Re-sending the same document replaces its lines but keeps the received quantities.
 - `/purchasing/mapper` (`saveSkuMapping`) links an external SKU to an internal item, fixes the existing ad-hoc lines and moves POs from `Pending SKU Mapping` to `Synced`.
 - Receiving (`receivePOItems`, **Admin only**, from `/purchasing/[id]` or `/purchasing/receive`): adds stock to the one chosen warehouse, raises `POLine.received`, sets the PO to `Partial` or `Completed`. An ad-hoc line that is still unmapped at receipt creates a new `Raw` item (matched by name if one exists).
 - Lines can't be edited once a PO is `Partial` or `Completed`. Changing a PO's status manually never moves stock.
@@ -57,27 +57,31 @@ Every flow below writes both `ItemStock` and `Item.currentStock` inside one tran
 **Production (components → finished good)**
 - The BOM is edited on `/production` (`saveBOM` soft-deletes the old lines and restores or creates the new ones), or imported from Excel / built from inventory (`importBOM`, `createAssemblyFromItems`).
 - `runProduction`: one warehouse is selected. Components are consumed **from that warehouse** and the finished item is added **to the same warehouse**.
-- Editing or deleting a run reverses the stock using the **current** BOM, not the BOM at the time of the run.
+- Each run stores the recipe it consumed in `ProductionRunComponent` (qty per unit). Editing or deleting a run reverses stock from that snapshot. Runs created before the snapshot existed fall back to the current BOM.
+- In practice production and customer shipping both happen from the factory warehouse.
 
 **Sales (stock out, path 1)**
 - Draft SO → add lines (Draft only) → **Confirm** (the only status button in the UI). Confirm reserves `allocatedStock` and calls the iCount invoice mock.
-- **Supply** (`supplySOItems`) deducts the supplied quantity, taking it from the warehouses with the most stock first (the user doesn't pick a warehouse). It raises `SalesLine.shipped` and sets the SO to `Shipped` (partial) or `Completed`.
-- Admin can edit a line's shipped qty (`updateSalesLineShippedQty`). Increasing it deducts stock; decreasing it does **not** return stock (on purpose).
+- **Supply** (`supplySOItems(soId, items, warehouseId)`) is how goods go to customers. The user picks the source warehouse, like when receiving a PO, and stock is deducted from that warehouse only. It raises `SalesLine.shipped` and sets the SO to `Shipped` (partial) or `Completed`.
+- Admin can edit a line's shipped qty (`updateSalesLineShippedQty(lineId, qty, warehouseId?)`). Increasing it requires a source warehouse and deducts from it; decreasing it does **not** return stock (on purpose).
+- Setting an SO to `Completed` through `updateSalesOrderStatus` never moves stock. It is refused while quantities are still pending, so use Supply. Never add a stock deduction that picks a warehouse automatically.
 - MRP: `explodeOrderBOM`, `previewMissingRequirements` (+10% buffer) and `getCustomerMRPExcel` explode BOMs to raw materials. The MRP Excel has special SHORT/LONG logic for customer DFEND.
 
-**Shipping (stock out, path 2, and transfers)**
-- Outbound shipment: pick a source warehouse, add packages and items (manually or from Excel). **Confirm Arrival** (`confirmArrival`) deducts the stock from the source warehouse, marks serials `Sold` and sets status `Delivered`. The UI doesn't link outbound shipments to sales orders.
+**Shipping (mainly warehouse transfers)**
+- The business mostly uses Shipping for **transfers** between warehouses; customer deliveries go through Sales › Supply.
+- Outbound shipment (rarely used): pick a source warehouse, add packages and items (manually or from Excel). **Confirm Arrival** (`confirmArrival`) deducts the stock from the source warehouse, marks serials `Sold` and sets status `Delivered`. The UI doesn't link outbound shipments to sales orders, so don't also Supply the same goods.
 - Transfer: `completeTransfer` moves stock between warehouses. Quick transfer from inventory (`transferItemStock`) also records a `Completed` Transfer shipment.
 - `updateShipmentStatus` also deducts stock (Draft/Packed → Shipped/Delivered/Completed). It isn't called from the UI, and calling it before `confirmArrival` would deduct twice.
 
 **Manual stock**
-- `updateStock` and `bulkUpdateStock` set an absolute quantity per warehouse (any logged-in user). `importItems` (Admin) can overwrite `currentStock`. If the row has no known warehouse it writes only `currentStock`, which leaves the two stock figures out of sync.
+- `updateStock` and `bulkUpdateStock` set an absolute quantity per warehouse (any logged-in user).
+- `importItems` (Admin) imports a stock quantity only when the row names an existing warehouse. Otherwise the quantity is skipped with a warning, so `currentStock` stays the sum of the item's `ItemStock` rows.
 
 **Reports / Finance**
-- These compute on the fly from current `Item.cost` (not historical cost). Revenue counts every SO that isn't `Draft`, including `Cancelled`.
+- These compute on the fly from current `Item.cost` (not historical cost). Revenue counts SOs that are neither `Draft` nor `Cancelled`. Reports and Finance actions are Admin-only on the server.
 
 ## Roles
-`Admin`, `Manager`, `Warehouse` (default). Only `Admin` is actually special: it is required for deletes, receiving POs, importing items/BOMs, user management and some edits, and non-admins don't see Finance, Reports and Sales in the nav (UI only). `getItems` returns `cost: 0` to non-admins. `Manager` currently behaves like `Warehouse`. The session is re-read from the DB on each `getSession()` call, so role changes take effect immediately. Login is restricted to `@ks-waves.com` emails (plus `admin@ksw.com`).
+Two roles are in use: `Admin` and `Warehouse` (the regular user; there is no `Manager`). `Admin` is required for deletes, receiving POs, importing items/BOMs, user management, reports/finance and changing item cost. Non-admins don't see Finance, Reports and Sales in the nav. `getItems` returns `cost: 0` to non-admins, so their item edits never write `cost`. The session is re-read from the DB on each `getSession()` call, so role changes take effect immediately. Login is restricted to `@ks-waves.com` emails (plus `admin@ksw.com`).
 
 ## Server action conventions (follow these in new code)
 ```ts
@@ -107,8 +111,6 @@ export async function doThing(...) {
 - Use `showConfirm` before destructive actions.
 
 ## Known issues (verified in code, not yet fixed)
-- `src/app/reports/actions.ts`, `src/app/purchasing/mapper/actions.ts`, `src/app/actions.ts` and `getInspectionRecords` / `getItems` have no session check. The middleware only checks that a `session` cookie exists, not that it's valid.
-- A non-admin who edits an item in `/inventory` saves `cost: 0` (they receive `cost: 0` from `getItems`, and `updateItem` writes it back).
 - `generateInspectionReports` fetches any URL stored in `inspectionTemplateUrl` from the server.
 - Some comments in `purchasing/actions.ts` contain mojibake (garbled text from a wrong encoding). Keep files UTF-8.
 
