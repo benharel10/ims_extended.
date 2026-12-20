@@ -66,7 +66,7 @@ Every flow below writes both `ItemStock` and `Item.currentStock` inside one tran
 - **Supply** (`supplySOItems(soId, items, warehouseId)`) is how goods go to customers. The user picks the source warehouse, like when receiving a PO, and stock is deducted from that warehouse only. It raises `SalesLine.shipped` and sets the SO to `Shipped` (partial) or `Completed`.
 - Admin can edit a line's shipped qty (`updateSalesLineShippedQty(lineId, qty, warehouseId?)`). Increasing it requires a source warehouse and deducts from it; decreasing it does **not** return stock (on purpose).
 - Setting an SO to `Completed` through `updateSalesOrderStatus` never moves stock. It is refused while quantities are still pending, so use Supply. Never add a stock deduction that picks a warehouse automatically.
-- MRP: `explodeOrderBOM`, `previewMissingRequirements` (+10% buffer) and `getCustomerMRPExcel` explode BOMs to raw materials. The MRP Excel has special SHORT/LONG logic for customer DFEND.
+- MRP: `explodeOrderBOM`, `previewMissingRequirements` (+10% buffer) and `getCustomerMRPExcel` explode BOMs to raw materials. The MRP Excel shows Rev next to Name on both sheets and has special SHORT/LONG logic for customer DFEND. Its formula columns are looked up by key (`sheet1.getColumn(key).letter`), so columns can be added safely.
 
 **Shipping (mainly warehouse transfers)**
 - The business mostly uses Shipping for **transfers** between warehouses; customer deliveries go through Sales › Supply.

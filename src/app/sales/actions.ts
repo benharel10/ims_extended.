@@ -1047,6 +1047,7 @@ export async function getCustomerMRPExcel(customerName: string) {
             treeRows.push({
                 sku: skuWithIndent,
                 name: item.name,
+                revision: item.revision || '',
                 type: item.type,
                 qtyPerParent: depth === 0 ? '-' : qtyPerParent,
                 totalNeeded,
@@ -1130,6 +1131,7 @@ export async function getCustomerMRPExcel(customerName: string) {
         sheet1.columns = [
             { header: 'SKU', key: 'sku', width: 25 },
             { header: 'Name', key: 'name', width: 40 },
+            { header: 'Rev', key: 'revision', width: 10 },
             { header: 'Brand', key: 'brand', width: 20 },
             { header: 'Cost', key: 'cost', width: 15 },
             ...(isDFEND ? [{ header: 'BOM (S/L/B)', key: 'bomType', width: 16 }] : []),
@@ -1153,9 +1155,10 @@ export async function getCustomerMRPExcel(customerName: string) {
             headerRow1.getCell('bomType').alignment = { horizontal: 'center' };
         }
 
-        const baseCol = isDFEND ? 'F' : 'E';
-        const availCol = isDFEND ? 'G' : 'F';
-        const delivCol = isDFEND ? 'H' : 'G';
+        // Formula columns are looked up by key so adding/removing columns can't break the formula
+        const baseCol = sheet1.getColumn('baseQty').letter;
+        const availCol = sheet1.getColumn('availableStock').letter;
+        const delivCol = sheet1.getColumn('quantityInDelivery').letter;
 
         // Add raw material data
         for (const req of requirements.values()) {
@@ -1185,6 +1188,7 @@ export async function getCustomerMRPExcel(customerName: string) {
             const rowData: Record<string, any> = {
                 sku: req.item.sku,
                 name: req.item.name,
+                revision: req.item.revision || '',
                 brand: req.item.brand || '',
                 cost: itemCost,
                 baseQty,
@@ -1237,6 +1241,7 @@ export async function getCustomerMRPExcel(customerName: string) {
         sheet2.columns = [
             { header: 'SKU', key: 'sku', width: 35 },
             { header: 'Name', key: 'name', width: 45 },
+            { header: 'Rev', key: 'revision', width: 10 },
             { header: 'Type', key: 'type', width: 15 },
             { header: 'Qty Per Parent', key: 'qtyPerParent', width: 15 },
             { header: 'Total Needed', key: 'totalNeeded', width: 15 },
@@ -1261,6 +1266,7 @@ export async function getCustomerMRPExcel(customerName: string) {
             const row = sheet2.addRow({
                 sku: rowData.sku,
                 name: rowData.name,
+                revision: rowData.revision,
                 type: rowData.type,
                 qtyPerParent: rowData.qtyPerParent,
                 totalNeeded: rowData.totalNeeded,
