@@ -275,10 +275,7 @@ export default function ProductionPage() {
     function handleAddShortage(row: AvailabilityRow) {
         const warehouseId = parseInt(runToWarehouseId);
         const whName = warehouses.find(w => w.id === warehouseId)?.name || 'the production warehouse';
-        const note = row.hasBom
-            ? ' This item has its own BOM — adding stock here does NOT consume its components (use Run Production on it for that).'
-            : '';
-        showConfirm(`Add ${row.shortage} ${row.uom} of ${row.sku} to ${whName}? This increases stock without a purchase or transfer.${note}`, async () => {
+        showConfirm(`Add ${row.shortage} ${row.uom} of ${row.sku} to ${whName}? This increases stock without a purchase or transfer.`, async () => {
             const key = `${row.itemId}-add`;
             setTransferringKey(key);
             const res = await addComponentStock(row.itemId, warehouseId, row.shortage);
@@ -1065,7 +1062,7 @@ export default function ProductionPage() {
                                                                     {row.shortage > 0 ? row.shortage : '✓'}
                                                                 </td>
                                                                 <td style={{ padding: '0.6rem' }}>
-                                                                    {row.elsewhere.length === 0 && !(short && !row.missing) && <span style={{ color: 'var(--text-muted)' }}>—</span>}
+                                                                    {row.elsewhere.length === 0 && !(short && !row.missing && !row.hasBom) && <span style={{ color: 'var(--text-muted)' }}>—</span>}
                                                                     <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem' }}>
                                                                         {row.elsewhere.map(src => short && !row.missing ? (
                                                                             <button
@@ -1082,7 +1079,7 @@ export default function ProductionPage() {
                                                                         ) : (
                                                                             <span key={src.warehouseId} style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>{src.name}: {src.quantity}</span>
                                                                         ))}
-                                                                        {short && !row.missing && (
+                                                                        {short && !row.missing && !row.hasBom && (
                                                                             <button
                                                                                 className="btn btn-outline"
                                                                                 style={{ padding: '0.3rem 0.6rem', fontSize: '0.8rem', display: 'inline-flex', alignItems: 'center', gap: '0.3rem', borderColor: '#f59e0b', color: '#f59e0b' }}
@@ -1097,7 +1094,8 @@ export default function ProductionPage() {
                                                                     </div>
                                                                     {short && !row.missing && totalElsewhere < row.shortage && (
                                                                         <div style={{ fontSize: '0.8rem', color: '#f59e0b', marginTop: '0.3rem' }}>
-                                                                            Not enough stock in other warehouses — {round(row.shortage - totalElsewhere)} still missing after transfers. Use Add if it's built on the line.
+                                                                            Not enough stock in other warehouses — {round(row.shortage - totalElsewhere)} still missing after transfers.
+                                                                            {row.hasBom ? ' This is an assembly with its own BOM: produce it first (Run Production on it).' : " Use Add if it's built on the line."}
                                                                         </div>
                                                                     )}
                                                                 </td>

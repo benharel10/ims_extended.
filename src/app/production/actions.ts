@@ -216,6 +216,7 @@ async function wouldCreateCycle(parentId: number, childId: number): Promise<bool
 /**
  * Adds stock of a component to a warehouse from the Run Production screen
  * (e.g. an assembly that is built on the line and isn't really kept as stock).
+ * Refused for items with their own active BOM: those must be produced, so their components are consumed.
  * Increments ItemStock and Item.currentStock together and writes an ADD_STOCK_FOR_PRODUCTION audit log.
  */
 export async function addComponentStock(itemId: number, warehouseId: number, quantity: number) {
@@ -234,6 +235,10 @@ export async function addComponentStock(itemId: number, warehouseId: number, qua
             ]);
             if (!item || item.deletedAt) throw new Error('Item not found');
             if (!warehouse) throw new Error('Warehouse not found');
+            const ownBom = await tx.bOM.count({ where: { parentId: itemId, deletedAt: null } });
+            if (ownBom > 0) {
+                throw new Error(`${item.sku} is an assembly with its own BOM. Produce it with Run Production instead of adding stock.`);
+            }
 
             const stock = await tx.itemStock.upsert({
                 where: { itemId_warehouseId: { itemId, warehouseId } },
