@@ -10,6 +10,7 @@
  */
 import { prisma } from '@/lib/prisma';
 import { buildCostMap } from '@/lib/costing';
+import { canonicalSupplier } from '@/lib/suppliers';
 
 export type DateRange = { from?: string; to?: string }; // 'YYYY-MM-DD', inclusive
 
@@ -206,7 +207,7 @@ export async function loadContext() {
         const received = po.lines.reduce((a, l) => a + Number(l.received), 0);
         const lastReceiptDay = receipts.length ? dayKey(receipts[receipts.length - 1]) : finalDay;
         return {
-            id: po.id, poNumber: po.poNumber, supplier: po.supplier || 'Unknown', status: po.status,
+            id: po.id, poNumber: po.poNumber, supplier: canonicalSupplier(po.supplier), supplierAsTyped: (po.supplier ?? '').replace(/\s+/g, ' ').trim(), status: po.status,
             orderDay, dueDay, firstDay, finalDay, lastReceiptDay,
             leadDays: finalDay ? Math.max(0, daysBetween(orderDay, finalDay)) : null,
             firstLeadDays: firstDay ? Math.max(0, daysBetween(orderDay, firstDay)) : null,
@@ -437,6 +438,7 @@ export function supplierPerformance(ctx: ReportContext, rIn?: DateRange) {
         const inspected = qc.pass + qc.fail;
         return {
             supplier: String(supplier),
+            alsoAs: [...new Set(list.map(p => p.supplierAsTyped).filter(n => n && n !== supplier))].join(', '),
             poCount: list.length,
             completed: list.filter(p => p.status === 'Completed').length,
             open: list.filter(p => p.open).length,

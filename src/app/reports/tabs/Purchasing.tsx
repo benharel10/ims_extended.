@@ -29,7 +29,7 @@ export function SuppliersTab({ range }: { range: DateRange }) {
     type PoRow = Suppliers['orders'][number];
 
     const cols: Column<Row>[] = [
-        { key: 'supplier', label: 'Supplier', value: r => r.supplier, render: r => <strong>{r.supplier}</strong> },
+        { key: 'supplier', label: 'Supplier', value: r => r.supplier, exportValue: r => r.supplier, render: r => <div><strong>{r.supplier}</strong>{r.alsoAs && <div style={{ color: 'var(--text-muted)', fontSize: '0.72rem' }}>also as: {r.alsoAs}</div>}</div> },
         { key: 'poCount', label: 'POs', value: r => r.poCount, align: 'right' },
         { key: 'avgLead', label: 'Avg lead time', value: r => r.avgLeadDays, render: r => daysTxt(r.avgLeadDays), align: 'right' },
         { key: 'range', label: 'Min–max', value: r => r.maxLeadDays, render: r => (r.minLeadDays == null ? '—' : `${r.minLeadDays}–${r.maxLeadDays} d`), align: 'right' },
