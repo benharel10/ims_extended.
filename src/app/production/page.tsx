@@ -1,12 +1,14 @@
 'use client'
 import React, { useState, useEffect, useRef } from 'react';
 import Link from 'next/link';
-import { PackageCheck, ScanLine, History, Settings, Play, Plus, Trash2, Save, Edit2, Upload, Download } from 'lucide-react';
+import { PackageCheck, ScanLine, History, Settings, Play, Plus, Trash2, Save, Edit2, Upload, Download, ArrowRightLeft, AlertTriangle, CheckCircle2 } from 'lucide-react';
 import * as XLSX from 'xlsx';
-import { getAssemblyParents, getComponentOptions, getBOM, saveBOM, runProduction, getProductionRuns, updateProductionRun, deleteProductionRun, bulkDeleteProductionRuns, getWarehouses, exportBOMExcel } from './actions';
-import { createItem, deleteItem, updateItemCost } from '../inventory/actions';
+import { getAssemblyParents, getComponentOptions, getBOM, saveBOM, runProduction, getProductionRuns, updateProductionRun, deleteProductionRun, bulkDeleteProductionRuns, getWarehouses, exportBOMExcel, getProductionAvailability } from './actions';
+import { createItem, deleteItem, updateItemCost, transferItemStock } from '../inventory/actions';
 import { useSystem } from '@/components/SystemProvider';
 
+
+const round = (n: number) => Math.round(n * 1e8) / 1e8;
 
 export default function ProductionPage() {
     const { user, showAlert, showConfirm } = useSystem();
@@ -43,6 +45,18 @@ export default function ProductionPage() {
     const [productionRuns, setProductionRuns] = useState<any[]>([]);
 
     const [runToWarehouseId, setRunToWarehouseId] = useState<string>('');
+
+    // --- Component availability for the planned run ---
+    type AvailabilityRow = {
+        itemId: number; sku: string; name: string; uom: string; missing: boolean;
+        qtyPerUnit: number; required: number; available: number; shortage: number;
+        elsewhere: { warehouseId: number; name: string; quantity: number }[];
+    };
+    const [availability, setAvailability] = useState<AvailabilityRow[] | null>(null);
+    const [availabilityError, setAvailabilityError] = useState('');
+    const [availabilityLoading, setAvailabilityLoading] = useState(false);
+    const [availabilityTick, setAvailabilityTick] = useState(0);
+    const [transferringKey, setTransferringKey] = useState<string | null>(null);
 
     // --- Edit Run State ---
     const [editingRunId, setEditingRunId] = useState<number | null>(null);
@@ -209,6 +223,53 @@ export default function ProductionPage() {
                 setRunToWarehouseId(String(whRes.data[0].id));
             }
         }
+    }
+
+    // Re-check component availability whenever the planned run changes (debounced)
+    useEffect(() => {
+        const parentId = parseInt(runParentId);
+        const warehouseId = parseInt(runToWarehouseId);
+        let cancelled = false;
+        const timer = setTimeout(async () => {
+            if (!parentId || !warehouseId || !(runQuantity > 0)) {
+                setAvailability(null);
+                setAvailabilityError('');
+                return;
+            }
+            setAvailabilityLoading(true);
+            const res = await getProductionAvailability(parentId, runQuantity, warehouseId);
+            if (cancelled) return;
+            setAvailabilityLoading(false);
+            if (res.success) {
+                setAvailability((res.data || []) as AvailabilityRow[]);
+                setAvailabilityError('');
+            } else {
+                setAvailability(null);
+                setAvailabilityError(res.error || 'Failed to check availability');
+            }
+        }, 300);
+        return () => { cancelled = true; clearTimeout(timer); };
+    }, [runParentId, runQuantity, runToWarehouseId, availabilityTick]);
+
+    const shortRows = (availability || []).filter(r => r.shortage > 0 || r.missing);
+    const canRun = !!availability && availability.length > 0 && shortRows.length === 0 && !availabilityLoading;
+
+    function handleTransferShortage(row: AvailabilityRow, source: { warehouseId: number; name: string; quantity: number }) {
+        const toWarehouseId = parseInt(runToWarehouseId);
+        const toName = warehouses.find(w => w.id === toWarehouseId)?.name || 'the production warehouse';
+        const qty = Math.min(row.shortage, source.quantity);
+        showConfirm(`Transfer ${qty} ${row.uom} of ${row.sku} from ${source.name} to ${toName}?`, async () => {
+            const key = `${row.itemId}-${source.warehouseId}`;
+            setTransferringKey(key);
+            const res = await transferItemStock(row.itemId, source.warehouseId, toWarehouseId, qty);
+            setTransferringKey(null);
+            if (res.success) {
+                showAlert(`Transferred ${qty} ${row.uom} of ${row.sku} to ${toName}`, 'success');
+                setAvailabilityTick(t => t + 1);
+            } else {
+                showAlert(res.error || 'Transfer failed', 'error');
+            }
+        });
     }
 
     async function loadParentBOM(id: number) {
@@ -445,6 +506,7 @@ export default function ProductionPage() {
                 setRunMessage('Production complete! Stock updated.');
                 setRunQuantity(1);
                 setSerialNumbers('');
+                setAvailabilityTick(t => t + 1);
             } else {
                 setRunStatus('error');
                 setRunMessage(res.error || 'Production failed.');
@@ -839,7 +901,7 @@ export default function ProductionPage() {
                                 </div>
 
                                 <div style={{ marginBottom: '1.5rem' }}>
-                                    <label style={{ display: 'block', marginBottom: '0.5rem' }}>Destination Warehouse (Finished Product)</label>
+                                    <label style={{ display: 'block', marginBottom: '0.5rem' }}>Production Warehouse (components are taken from here, the product is added here)</label>
                                     <select
                                         className="input-group"
                                         style={{ width: '100%', padding: '0.75rem', background: 'var(--bg-dark)', color: 'white', border: '1px solid var(--border-color)', borderRadius: 'var(--radius-md)' }}
@@ -890,7 +952,13 @@ export default function ProductionPage() {
                                 })()}
 
 
-                                <button className="btn btn-primary" style={{ width: '100%', padding: '1rem', fontSize: '1.1rem' }} onClick={handleRunProduction}>
+                                <button
+                                    className="btn btn-primary"
+                                    style={{ width: '100%', padding: '1rem', fontSize: '1.1rem', opacity: canRun ? 1 : 0.5, cursor: canRun ? 'pointer' : 'not-allowed' }}
+                                    onClick={handleRunProduction}
+                                    disabled={!canRun}
+                                    title={canRun ? undefined : shortRows.length > 0 ? 'Some components are short in the selected warehouse' : undefined}
+                                >
                                     Assemble & Update Stock
                                 </button>
                             </div>
@@ -904,7 +972,7 @@ export default function ProductionPage() {
                                     <li>Verify sufficient stock for all components.</li>
                                     <li>Deduct component quantities from inventory.</li>
                                     <li>Increase the finished product stock.</li>
-                                    <li>Fail if any component is missing.</li>
+                                    <li>Components are taken only from the selected warehouse — move short ones with the buttons below.</li>
                                 </ul>
 
                                 {runMessage && (
@@ -920,6 +988,97 @@ export default function ProductionPage() {
                                 )}
                             </div>
                         </div>
+
+                        {/* --- Component availability --- */}
+                        {runParentId && runToWarehouseId && runQuantity > 0 && (
+                            <div style={{ marginTop: '2rem' }}>
+                                <h3 style={{ marginBottom: '0.75rem', display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                                    Component Availability
+                                    <span style={{ fontSize: '0.85rem', fontWeight: 400, color: 'var(--text-muted)' }}>
+                                        for {runQuantity} unit(s) in {warehouses.find(w => String(w.id) === runToWarehouseId)?.name}
+                                    </span>
+                                    {availabilityLoading && <span style={{ fontSize: '0.85rem', fontWeight: 400, color: 'var(--text-muted)' }}>checking…</span>}
+                                </h3>
+                                {availabilityError && <div style={{ color: '#ef4444', marginBottom: '0.75rem' }}>{availabilityError}</div>}
+                                {availability && availability.length === 0 && (
+                                    <div style={{ color: 'var(--text-muted)' }}>This product has no BOM. Define it in the Define Assembly tab first.</div>
+                                )}
+                                {availability && availability.length > 0 && (
+                                    <>
+                                        <div style={{
+                                            display: 'flex', alignItems: 'center', gap: '0.5rem', marginBottom: '0.75rem', padding: '0.75rem 1rem',
+                                            borderRadius: 'var(--radius-md)',
+                                            background: shortRows.length ? 'rgba(239, 68, 68, 0.1)' : 'rgba(16, 185, 129, 0.1)',
+                                            color: shortRows.length ? '#ef4444' : '#10b981',
+                                            border: `1px solid ${shortRows.length ? '#ef4444' : '#10b981'}`
+                                        }}>
+                                            {shortRows.length
+                                                ? <><AlertTriangle size={18} /> {shortRows.length} of {availability.length} components are short in this warehouse. Transfer them or change the quantity.</>
+                                                : <><CheckCircle2 size={18} /> All {availability.length} components are available.</>}
+                                        </div>
+                                        <div className="table-responsive">
+                                            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.9rem' }}>
+                                                <thead>
+                                                    <tr style={{ borderBottom: '1px solid var(--border-color)', textAlign: 'left', color: 'var(--text-muted)' }}>
+                                                        <th style={{ padding: '0.6rem' }}>Component</th>
+                                                        <th style={{ padding: '0.6rem', textAlign: 'right' }}>Per unit</th>
+                                                        <th style={{ padding: '0.6rem', textAlign: 'right' }}>Required</th>
+                                                        <th style={{ padding: '0.6rem', textAlign: 'right' }}>In warehouse</th>
+                                                        <th style={{ padding: '0.6rem', textAlign: 'right' }}>Short</th>
+                                                        <th style={{ padding: '0.6rem' }}>Other warehouses</th>
+                                                    </tr>
+                                                </thead>
+                                                <tbody>
+                                                    {availability.map(row => {
+                                                        const short = row.shortage > 0 || row.missing;
+                                                        const totalElsewhere = row.elsewhere.reduce((sum, e) => sum + e.quantity, 0);
+                                                        return (
+                                                            <tr key={row.itemId} style={{ borderBottom: '1px solid var(--border-color)', background: short ? 'rgba(239, 68, 68, 0.06)' : undefined }}>
+                                                                <td style={{ padding: '0.6rem' }}>
+                                                                    <div style={{ fontWeight: 600 }}>{row.sku}</div>
+                                                                    <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>{row.name}{row.missing ? ' — item deleted' : ''}</div>
+                                                                </td>
+                                                                <td style={{ padding: '0.6rem', textAlign: 'right' }}>{row.qtyPerUnit}</td>
+                                                                <td style={{ padding: '0.6rem', textAlign: 'right' }}>{row.required}</td>
+                                                                <td style={{ padding: '0.6rem', textAlign: 'right' }}>{row.available}</td>
+                                                                <td style={{ padding: '0.6rem', textAlign: 'right', fontWeight: 700, color: short ? '#ef4444' : '#10b981' }}>
+                                                                    {row.shortage > 0 ? row.shortage : '✓'}
+                                                                </td>
+                                                                <td style={{ padding: '0.6rem' }}>
+                                                                    {row.elsewhere.length === 0 && <span style={{ color: 'var(--text-muted)' }}>—</span>}
+                                                                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem' }}>
+                                                                        {row.elsewhere.map(src => short && !row.missing ? (
+                                                                            <button
+                                                                                key={src.warehouseId}
+                                                                                className="btn btn-outline"
+                                                                                style={{ padding: '0.3rem 0.6rem', fontSize: '0.8rem', display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}
+                                                                                disabled={transferringKey !== null}
+                                                                                onClick={() => handleTransferShortage(row, src)}
+                                                                                title={`Move ${Math.min(row.shortage, src.quantity)} from ${src.name}`}
+                                                                            >
+                                                                                <ArrowRightLeft size={14} />
+                                                                                {transferringKey === `${row.itemId}-${src.warehouseId}` ? 'Moving…' : `Move ${Math.min(row.shortage, src.quantity)} from ${src.name}`}
+                                                                            </button>
+                                                                        ) : (
+                                                                            <span key={src.warehouseId} style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>{src.name}: {src.quantity}</span>
+                                                                        ))}
+                                                                    </div>
+                                                                    {short && !row.missing && totalElsewhere < row.shortage && (
+                                                                        <div style={{ fontSize: '0.8rem', color: '#f59e0b', marginTop: '0.3rem' }}>
+                                                                            Not enough stock in any warehouse — {round(row.shortage - totalElsewhere)} still missing after transfers.
+                                                                        </div>
+                                                                    )}
+                                                                </td>
+                                                            </tr>
+                                                        );
+                                                    })}
+                                                </tbody>
+                                            </table>
+                                        </div>
+                                    </>
+                                )}
+                            </div>
+                        )}
 
                         {/* --- History List --- */}
                         <div style={{ marginTop: '2rem', borderTop: '1px solid var(--border-color)', paddingTop: '2rem' }}>

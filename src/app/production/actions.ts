@@ -215,6 +215,67 @@ async function wouldCreateCycle(parentId: number, childId: number): Promise<bool
 
 // ─── Run Production ──────────────────────────────────────────────────────────
 
+const round8 = (n: number) => Math.round(n * 1e8) / 1e8;
+
+/**
+ * Component availability for a planned run: what the BOM needs for `quantity` units,
+ * what the chosen warehouse holds, the shortage, and where else the component is in stock.
+ * Read-only; used by the Run Production screen before the run.
+ */
+export async function getProductionAvailability(parentId: number, quantity: number, warehouseId: number) {
+    try {
+        const session = await getSession();
+        if (!session?.user) return { success: false, error: 'Unauthorized' };
+        if (!Number.isInteger(parentId) || parentId <= 0 || !Number.isInteger(warehouseId) || warehouseId <= 0) {
+            return { success: false, error: 'Select a product and a warehouse' };
+        }
+        if (!Number.isFinite(quantity) || quantity <= 0) return { success: false, error: 'Quantity must be greater than 0' };
+
+        const bom = await prisma.bOM.findMany({
+            where: { parentId, deletedAt: null },
+            select: { childId: true, quantity: true }
+        });
+        const perUnit = new Map<number, number>();
+        for (const line of bom) perUnit.set(line.childId, (perUnit.get(line.childId) || 0) + Number(line.quantity));
+
+        const items = await prisma.item.findMany({
+            where: { id: { in: [...perUnit.keys()] } },
+            select: {
+                id: true, sku: true, name: true, uom: true, deletedAt: true,
+                stocks: { select: { warehouseId: true, quantity: true, warehouse: { select: { name: true } } } }
+            }
+        });
+
+        const rows = [...perUnit].map(([childId, qtyPerUnit]) => {
+            const item = items.find(i => i.id === childId);
+            const required = round8(qtyPerUnit * quantity);
+            const available = Number(item?.stocks.find(s => s.warehouseId === warehouseId)?.quantity ?? 0);
+            const shortage = Math.max(0, round8(required - available));
+            const elsewhere = (item?.stocks || [])
+                .filter(s => s.warehouseId !== warehouseId && Number(s.quantity) > 0)
+                .map(s => ({ warehouseId: s.warehouseId, name: s.warehouse.name, quantity: Number(s.quantity) }))
+                .sort((a, b) => b.quantity - a.quantity);
+            return {
+                itemId: childId,
+                sku: item?.sku ?? `#${childId}`,
+                name: item?.name ?? '(missing item)',
+                uom: item?.uom ?? '',
+                missing: !item || !!item.deletedAt,
+                qtyPerUnit,
+                required,
+                available,
+                shortage,
+                elsewhere,
+            };
+        }).sort((a, b) => (b.shortage > 0 ? 1 : 0) - (a.shortage > 0 ? 1 : 0) || a.sku.localeCompare(b.sku));
+
+        return { success: true, data: rows };
+    } catch (error) {
+        await logError('production.getProductionAvailability', error);
+        return { success: false, error: 'Failed to check component availability' };
+    }
+}
+
 export async function runProduction(parentId: number, quantity: number, serialNumbers: string[] = [], toWarehouseId?: number) {
     try {
         const session = await getSession();
@@ -236,25 +297,29 @@ export async function runProduction(parentId: number, quantity: number, serialNu
                 throw new Error('A warehouse must be selected for production.');
             }
 
-            // 2. Pre-flight stock check for ALL components before deducting anything
+            // 2. Pre-flight stock check for ALL components before deducting anything.
+            //    Lines for the same component are summed, and every shortage is reported at once.
+            const required = new Map<number, number>();
             for (const line of bom) {
-                const requiredQty = Number(line.quantity) * quantity;
-                const childItem = await tx.item.findUnique({
-                    where: { id: line.childId },
-                    include: { stocks: true }
-                });
+                required.set(line.childId, round8((required.get(line.childId) || 0) + Number(line.quantity) * quantity));
+            }
+            const children = await tx.item.findMany({
+                where: { id: { in: [...required.keys()] } },
+                select: { id: true, sku: true, deletedAt: true, stocks: { where: { warehouseId: toWarehouseId }, select: { quantity: true } } }
+            });
+            const shortages: string[] = [];
+            for (const [childId, requiredQty] of required) {
+                const childItem = children.find(c => c.id === childId);
                 if (!childItem || childItem.deletedAt) {
-                    throw new Error(`Component (ID: ${line.childId}) no longer exists`);
+                    throw new Error(`Component (ID: ${childId}) no longer exists`);
                 }
-
-                const stockInSelectedWarehouse = childItem.stocks.find(s => s.warehouseId === toWarehouseId);
-                const available = stockInSelectedWarehouse ? Number(stockInSelectedWarehouse.quantity) : 0;
-
+                const available = Number(childItem.stocks[0]?.quantity ?? 0);
                 if (available < requiredQty) {
-                    throw new Error(
-                        `Insufficient stock for "${childItem.sku}" in the selected warehouse. Required: ${requiredQty}, Available: ${available}`
-                    );
+                    shortages.push(`${childItem.sku} (required ${requiredQty}, available ${available}, short ${round8(requiredQty - available)})`);
                 }
+            }
+            if (shortages.length > 0) {
+                throw new Error(`Insufficient stock in the selected warehouse for ${shortages.length} component(s): ${shortages.join('; ')}`);
             }
 
             // 3. Deduct stock from components (all checks passed — safe to write)
@@ -374,6 +439,7 @@ export async function getProductionRuns() {
                     ...run.item,
                     minStock: Number(run.item.minStock),
                     currentStock: Number(run.item.currentStock),
+                    allocatedStock: Number(run.item.allocatedStock),
                     cost: Number(run.item.cost),
                     price: Number(run.item.price)
                 } : null
