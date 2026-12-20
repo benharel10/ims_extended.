@@ -1265,3 +1265,53 @@ a,
 .mobile-actions-btn {
   display: none;
 }
+/* Compact inputs and ghost buttons (Reports / Finance) */
+.input {
+  width: 100%;
+  padding: 0.5rem 0.75rem;
+  background: var(--bg-hover);
+  border: 1px solid var(--border-color);
+  border-radius: 0.5rem;
+  color: var(--text-main);
+  font-family: var(--font-sans);
+  font-size: 0.875rem;
+  outline: none;
+}
+.input:focus {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 2px var(--primary-glow);
+}
+input.input[type="date"] { color-scheme: dark; }
+.btn-ghost {
+  background: transparent;
+  color: var(--text-muted);
+  border: 1px solid transparent;
+}
+.btn-ghost:hover { background: var(--bg-hover); color: var(--text-main); }
+.report-tabs { display: flex; gap: 0.35rem; flex-wrap: wrap; }
+.report-tab {
+  padding: 0.45rem 0.85rem;
+  border-radius: 999px;
+  font-size: 0.85rem;
+  border: 1px solid var(--border-color);
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.report-tab:hover { color: var(--text-main); background: var(--bg-hover); }
+.report-tab.active { background: var(--primary); border-color: var(--primary); color: #fff; }
+.report-group {
+  padding: 0.6rem 1rem;
+  font-weight: 600;
+  font-size: 0.9rem;
+  border: none;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+.report-group.active { color: var(--text-main); border-bottom-color: var(--primary); }
