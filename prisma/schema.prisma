@@ -68,6 +68,7 @@ model Item {
   salesOrders            SalesOrder[]
   serialized             SerializedItem[]
   productionComponents   ProductionRunComponent[]
+  salesSupplies          SalesSupply[]
 
   @@index([deletedAt])
   @@index([sku])
@@ -163,20 +164,43 @@ model SalesOrder {
   item                Item?           @relation(fields: [itemId], references: [id])
   productionRun       ProductionRun?  @relation(fields: [productionRunId], references: [id])
   shipments           Shipment[]
+  supplies            SalesSupply[]
 
   @@index([status])
   @@index([createdAt])
 }
 
 model SalesLine {
-  id        Int        @id @default(autoincrement())
+  id        Int           @id @default(autoincrement())
   soId      Int
   itemId    Int
-  quantity  Decimal    @db.Decimal(20, 8)
-  shipped   Decimal    @default(0) @db.Decimal(20, 8)
+  quantity  Decimal       @db.Decimal(20, 8)
+  shipped   Decimal       @default(0) @db.Decimal(20, 8)
   unitPrice Float
-  item      Item       @relation(fields: [itemId], references: [id], onDelete: Cascade)
-  so        SalesOrder @relation(fields: [soId], references: [id], onDelete: Cascade)
+  item      Item          @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  so        SalesOrder    @relation(fields: [soId], references: [id], onDelete: Cascade)
+  supplies  SalesSupply[]
+}
+
+/// One row per supply event (or a negative correction of the shipped qty).
+/// Revenue and cost of goods are recognised from these rows, at the cost the goods had when they were supplied.
+model SalesSupply {
+  id          Int        @id @default(autoincrement())
+  soId        Int
+  lineId      Int
+  itemId      Int
+  warehouseId Int?
+  quantity    Decimal    @db.Decimal(20, 8)
+  unitPrice   Float
+  unitCost    Float
+  userId      Int?
+  createdAt   DateTime   @default(now())
+  so          SalesOrder @relation(fields: [soId], references: [id], onDelete: Cascade)
+  line        SalesLine  @relation(fields: [lineId], references: [id], onDelete: Cascade)
+  item        Item       @relation(fields: [itemId], references: [id], onDelete: Cascade)
+
+  @@index([soId])
+  @@index([createdAt])
 }
 
 model ICountSyncLog {

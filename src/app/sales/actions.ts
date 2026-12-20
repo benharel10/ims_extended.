@@ -8,6 +8,7 @@ import { logError } from '@/lib/errorLogger';
 import { createInvoiceInICount } from '@/lib/icount';
 import { CreateSalesOrderSchema, AddSalesLineSchema, UpdateSalesStatusSchema, LinkSalesOrderSchema, parseSchema } from '@/lib/schemas';
 import ExcelJS from 'exceljs';
+import { buildCostMap } from '@/lib/costing';
 
 // ─── Read ─────────────────────────────────────────────────────────────────────
 
@@ -439,6 +440,9 @@ export async function supplySOItems(
         if (!warehouseId || warehouseId <= 0) return { success: false, error: 'Select the warehouse the items are supplied from' };
         if (items.every(i => i.qty <= 0)) return { success: false, error: 'At least one item with a positive quantity is required' };
 
+        // Cost of the goods at the moment they leave (BOM roll-up), stored on each supply row for the reports
+        const costMap = await buildCostMap(prisma);
+
         await prisma.$transaction(async (tx) => {
             const order = await tx.salesOrder.findUnique({
                 where: { id: soId },
@@ -506,6 +510,20 @@ export async function supplySOItems(
                 await tx.salesLine.update({
                     where: { id: line.id },
                     data: { shipped: { increment: req.qty } }
+                });
+
+                // 4. Record the supply event (revenue/COGS history)
+                await tx.salesSupply.create({
+                    data: {
+                        soId,
+                        lineId: line.id,
+                        itemId: line.itemId,
+                        warehouseId,
+                        quantity: req.qty,
+                        unitPrice: Number(line.unitPrice),
+                        unitCost: costMap.get(line.itemId) ?? 0,
+                        userId: session.user.id
+                    }
                 });
             }
 
@@ -779,6 +797,8 @@ export async function updateSalesLineShippedQty(lineId: number, newShipped: numb
             return { success: false, error: 'Invalid shipped quantity' };
         }
 
+        const costMap = await buildCostMap(prisma);
+
         await prisma.$transaction(async (tx) => {
             const line = await tx.salesLine.findUnique({
                 where: { id: lineId },
@@ -827,6 +847,28 @@ export async function updateSalesLineShippedQty(lineId: number, newShipped: numb
             await tx.salesLine.update({
                 where: { id: lineId },
                 data: { shipped: newShipped }
+            });
+
+            // Record the change as a supply event (negative when the shipped qty is corrected down),
+            // so revenue/COGS in the reports follow the shipped quantity.
+            const diffQty = newShipped - oldShipped;
+            let unitCost = costMap.get(line.itemId) ?? 0;
+            if (diffQty < 0) {
+                const previous = await tx.salesSupply.findMany({ where: { lineId }, select: { quantity: true, unitCost: true } });
+                const prevQty = previous.reduce((a, r) => a + Number(r.quantity), 0);
+                if (prevQty > 0) unitCost = previous.reduce((a, r) => a + Number(r.quantity) * r.unitCost, 0) / prevQty;
+            }
+            await tx.salesSupply.create({
+                data: {
+                    soId: line.soId,
+                    lineId,
+                    itemId: line.itemId,
+                    warehouseId: diffQty > 0 ? warehouseId : null,
+                    quantity: diffQty,
+                    unitPrice: Number(line.unitPrice),
+                    unitCost,
+                    userId: session.user.id
+                }
             });
 
             // Recalculate order status
