@@ -276,6 +276,25 @@ export default function SalesPage() {
         }
     }
 
+    async function handleCancelOrder(order: { id: number; soNumber: string; lines: { quantity: number; shipped: number }[] }) {
+        const anySupplied = order.lines.some(l => Number(l.shipped) > 0);
+        showConfirm(
+            `Cancel order ${order.soNumber}?`,
+            async () => {
+                const res = await updateSalesOrderStatus(order.id, 'Cancelled');
+                if (res.success) {
+                    showAlert(`Order ${order.soNumber} cancelled`, 'success');
+                    loadOrders();
+                } else {
+                    showAlert(res.error || 'Failed to cancel order', 'error');
+                }
+            },
+            anySupplied
+                ? 'Reserved stock for the unsupplied quantities will be released. Items already supplied are NOT returned to stock.'
+                : 'Reserved stock for this order will be released.'
+        );
+    }
+
     async function handleConfirmOrder(id: number) {
         showConfirm('Are you sure you want to confirm this order? This will sync to iCount.', async () => {
             const res = await updateSalesOrderStatus(id, 'Confirmed');
@@ -626,6 +645,16 @@ export default function SalesPage() {
                                                                 onClick={() => handleConfirmOrder(order.id)}
                                                             >
                                                                 Confirm
+                                                            </button>
+                                                        )}
+                                                        {isAdmin && (order.status === 'Confirmed' || order.status === 'Shipped') && (
+                                                            <button
+                                                                className="btn btn-outline"
+                                                                style={{ fontSize: '0.8rem', padding: '0.4rem 0.8rem', color: '#f59e0b', borderColor: '#f59e0b' }}
+                                                                onClick={() => handleCancelOrder(order)}
+                                                                title="Cancel order and release reserved stock"
+                                                            >
+                                                                Cancel
                                                             </button>
                                                         )}
                                                         {isAdmin && (

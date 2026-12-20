@@ -61,7 +61,8 @@ Every flow below writes both `ItemStock` and `Item.currentStock` inside one tran
 - In practice production and customer shipping both happen from the factory warehouse.
 
 **Sales (stock out, path 1)**
-- Draft SO → add lines (Draft only) → **Confirm** (the only status button in the UI). Confirm reserves `allocatedStock` and calls the iCount invoice mock.
+- Draft SO → add lines (Draft only) → **Confirm**. Confirm reserves `allocatedStock` and calls the iCount invoice mock.
+- **Cancel** (Admin only, for `Confirmed` / `Shipped` orders, from the sales list). It releases the reservation on the unsupplied quantity and writes a `CANCEL_SO` audit log. Quantities already supplied are **not** returned to stock. Completed orders can't be cancelled, and Draft orders are deleted instead.
 - **Supply** (`supplySOItems(soId, items, warehouseId)`) is how goods go to customers. The user picks the source warehouse, like when receiving a PO, and stock is deducted from that warehouse only. It raises `SalesLine.shipped` and sets the SO to `Shipped` (partial) or `Completed`.
 - Admin can edit a line's shipped qty (`updateSalesLineShippedQty(lineId, qty, warehouseId?)`). Increasing it requires a source warehouse and deducts from it; decreasing it does **not** return stock (on purpose).
 - Setting an SO to `Completed` through `updateSalesOrderStatus` never moves stock. It is refused while quantities are still pending, so use Supply. Never add a stock deduction that picks a warehouse automatically.

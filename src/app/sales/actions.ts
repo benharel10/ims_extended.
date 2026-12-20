@@ -295,6 +295,12 @@ export async function updateSalesOrderStatus(id: number, status: string) {
 
             if (!currentOrder) throw new Error('Order not found');
 
+            if (status === 'Cancelled') {
+                if (session.user.role !== 'Admin') throw new Error('Unauthorized — only admins can cancel orders');
+                if (currentOrder.status === 'Cancelled') throw new Error('Order is already cancelled');
+                if (currentOrder.status === 'Completed') throw new Error('A completed order cannot be cancelled');
+            }
+
             // ALLOCATION LOGIC:
             if (status === 'Confirmed' && !currentOrder.isAllocated) {
                 // If moving into Confirmed state, allocate the stock.
@@ -330,6 +336,18 @@ export async function updateSalesOrderStatus(id: number, status: string) {
                 if (hasPending) {
                     throw new Error('This order still has unsupplied quantities. Use "Supply" and choose the source warehouse.');
                 }
+            }
+
+            if (status === 'Cancelled') {
+                await tx.systemLog.create({
+                    data: {
+                        userId: session.user.id,
+                        action: 'CANCEL_SO',
+                        entity: 'SalesOrder',
+                        entityId: id,
+                        details: JSON.stringify({ previousStatus: currentOrder.status, releasedAllocation: currentOrder.isAllocated })
+                    }
+                });
             }
 
             return await tx.salesOrder.update({
