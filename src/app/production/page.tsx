@@ -3,7 +3,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import Link from 'next/link';
 import { PackageCheck, ScanLine, History, Settings, Play, Plus, Trash2, Save, Edit2, Upload, Download, ArrowRightLeft, AlertTriangle, CheckCircle2 } from 'lucide-react';
 import * as XLSX from 'xlsx';
-import { getAssemblyParents, getComponentOptions, getBOM, saveBOM, runProduction, getProductionRuns, updateProductionRun, deleteProductionRun, bulkDeleteProductionRuns, getWarehouses, exportBOMExcel, getProductionAvailability } from './actions';
+import { getAssemblyParents, getComponentOptions, getBOM, saveBOM, runProduction, getProductionRuns, updateProductionRun, deleteProductionRun, bulkDeleteProductionRuns, getWarehouses, exportBOMExcel, getProductionAvailability, addComponentStock } from './actions';
 import { createItem, deleteItem, updateItemCost, transferItemStock } from '../inventory/actions';
 import { useSystem } from '@/components/SystemProvider';
 
@@ -48,7 +48,7 @@ export default function ProductionPage() {
 
     // --- Component availability for the planned run ---
     type AvailabilityRow = {
-        itemId: number; sku: string; name: string; uom: string; missing: boolean;
+        itemId: number; sku: string; name: string; uom: string; missing: boolean; hasBom: boolean;
         qtyPerUnit: number; required: number; available: number; shortage: number;
         elsewhere: { warehouseId: number; name: string; quantity: number }[];
     };
@@ -268,6 +268,26 @@ export default function ProductionPage() {
                 setAvailabilityTick(t => t + 1);
             } else {
                 showAlert(res.error || 'Transfer failed', 'error');
+            }
+        });
+    }
+
+    function handleAddShortage(row: AvailabilityRow) {
+        const warehouseId = parseInt(runToWarehouseId);
+        const whName = warehouses.find(w => w.id === warehouseId)?.name || 'the production warehouse';
+        const note = row.hasBom
+            ? ' This item has its own BOM — adding stock here does NOT consume its components (use Run Production on it for that).'
+            : '';
+        showConfirm(`Add ${row.shortage} ${row.uom} of ${row.sku} to ${whName}? This increases stock without a purchase or transfer.${note}`, async () => {
+            const key = `${row.itemId}-add`;
+            setTransferringKey(key);
+            const res = await addComponentStock(row.itemId, warehouseId, row.shortage);
+            setTransferringKey(null);
+            if (res.success) {
+                showAlert(`Added ${row.shortage} ${row.uom} of ${row.sku} to ${whName}`, 'success');
+                setAvailabilityTick(t => t + 1);
+            } else {
+                showAlert(res.error || 'Failed to add stock', 'error');
             }
         });
     }
@@ -1013,7 +1033,7 @@ export default function ProductionPage() {
                                             border: `1px solid ${shortRows.length ? '#ef4444' : '#10b981'}`
                                         }}>
                                             {shortRows.length
-                                                ? <><AlertTriangle size={18} /> {shortRows.length} of {availability.length} components are short in this warehouse. Transfer them or change the quantity.</>
+                                                ? <><AlertTriangle size={18} /> {shortRows.length} of {availability.length} components are short in this warehouse. Move or add them, or change the quantity.</>
                                                 : <><CheckCircle2 size={18} /> All {availability.length} components are available.</>}
                                         </div>
                                         <div className="table-responsive">
@@ -1045,7 +1065,7 @@ export default function ProductionPage() {
                                                                     {row.shortage > 0 ? row.shortage : '✓'}
                                                                 </td>
                                                                 <td style={{ padding: '0.6rem' }}>
-                                                                    {row.elsewhere.length === 0 && <span style={{ color: 'var(--text-muted)' }}>—</span>}
+                                                                    {row.elsewhere.length === 0 && !(short && !row.missing) && <span style={{ color: 'var(--text-muted)' }}>—</span>}
                                                                     <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem' }}>
                                                                         {row.elsewhere.map(src => short && !row.missing ? (
                                                                             <button
@@ -1062,10 +1082,22 @@ export default function ProductionPage() {
                                                                         ) : (
                                                                             <span key={src.warehouseId} style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>{src.name}: {src.quantity}</span>
                                                                         ))}
+                                                                        {short && !row.missing && (
+                                                                            <button
+                                                                                className="btn btn-outline"
+                                                                                style={{ padding: '0.3rem 0.6rem', fontSize: '0.8rem', display: 'inline-flex', alignItems: 'center', gap: '0.3rem', borderColor: '#f59e0b', color: '#f59e0b' }}
+                                                                                disabled={transferringKey !== null}
+                                                                                onClick={() => handleAddShortage(row)}
+                                                                                title={`Add ${row.shortage} to this warehouse without a transfer (e.g. assemblies built on the line)`}
+                                                                            >
+                                                                                <Plus size={14} />
+                                                                                {transferringKey === `${row.itemId}-add` ? 'Adding…' : `Add ${row.shortage} here`}
+                                                                            </button>
+                                                                        )}
                                                                     </div>
                                                                     {short && !row.missing && totalElsewhere < row.shortage && (
                                                                         <div style={{ fontSize: '0.8rem', color: '#f59e0b', marginTop: '0.3rem' }}>
-                                                                            Not enough stock in any warehouse — {round(row.shortage - totalElsewhere)} still missing after transfers.
+                                                                            Not enough stock in other warehouses — {round(row.shortage - totalElsewhere)} still missing after transfers. Use Add if it's built on the line.
                                                                         </div>
                                                                     )}
                                                                 </td>

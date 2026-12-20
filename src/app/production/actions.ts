@@ -213,6 +213,55 @@ async function wouldCreateCycle(parentId: number, childId: number): Promise<bool
     return false;
 }
 
+/**
+ * Adds stock of a component to a warehouse from the Run Production screen
+ * (e.g. an assembly that is built on the line and isn't really kept as stock).
+ * Increments ItemStock and Item.currentStock together and writes an ADD_STOCK_FOR_PRODUCTION audit log.
+ */
+export async function addComponentStock(itemId: number, warehouseId: number, quantity: number) {
+    try {
+        const session = await getSession();
+        if (!session?.user) return { success: false, error: 'Unauthorized' };
+        if (!Number.isInteger(itemId) || itemId <= 0 || !Number.isInteger(warehouseId) || warehouseId <= 0) {
+            return { success: false, error: 'Invalid item or warehouse' };
+        }
+        if (!Number.isFinite(quantity) || quantity <= 0) return { success: false, error: 'Quantity must be greater than 0' };
+
+        const details = await prisma.$transaction(async (tx) => {
+            const [item, warehouse] = await Promise.all([
+                tx.item.findUnique({ where: { id: itemId }, select: { id: true, sku: true, version: true, deletedAt: true } }),
+                tx.warehouse.findUnique({ where: { id: warehouseId }, select: { id: true, name: true } }),
+            ]);
+            if (!item || item.deletedAt) throw new Error('Item not found');
+            if (!warehouse) throw new Error('Warehouse not found');
+
+            const stock = await tx.itemStock.upsert({
+                where: { itemId_warehouseId: { itemId, warehouseId } },
+                update: { quantity: { increment: quantity } },
+                create: { itemId, warehouseId, quantity },
+            });
+            const occResult = await tx.item.updateMany({
+                where: { id: itemId, version: item.version },
+                data: { currentStock: { increment: quantity }, version: { increment: 1 } },
+            });
+            if (occResult.count === 0) throw new Error('Concurrency conflict: stock was updated simultaneously. Please try again.');
+
+            return { sku: item.sku, warehouseId, warehouse: warehouse.name, added: quantity, newWarehouseQty: Number(stock.quantity) };
+        });
+
+        await prisma.systemLog.create({
+            data: { userId: session.user.id, action: 'ADD_STOCK_FOR_PRODUCTION', entity: 'Item', entityId: itemId, details: JSON.stringify(details) }
+        }).catch(e => console.error('Audit log failed', e));
+
+        revalidatePath('/production');
+        revalidatePath('/inventory');
+        return { success: true, data: details };
+    } catch (error) {
+        await logError('production.addComponentStock', error);
+        return { success: false, error: error instanceof Error ? error.message : 'Failed to add stock' };
+    }
+}
+
 // ─── Run Production ──────────────────────────────────────────────────────────
 
 const round8 = (n: number) => Math.round(n * 1e8) / 1e8;
@@ -242,6 +291,7 @@ export async function getProductionAvailability(parentId: number, quantity: numb
             where: { id: { in: [...perUnit.keys()] } },
             select: {
                 id: true, sku: true, name: true, uom: true, deletedAt: true,
+                parentBOMs: { where: { deletedAt: null }, select: { id: true }, take: 1 },
                 stocks: { select: { warehouseId: true, quantity: true, warehouse: { select: { name: true } } } }
             }
         });
@@ -261,6 +311,7 @@ export async function getProductionAvailability(parentId: number, quantity: numb
                 name: item?.name ?? '(missing item)',
                 uom: item?.uom ?? '',
                 missing: !item || !!item.deletedAt,
+                hasBom: (item?.parentBOMs.length ?? 0) > 0,
                 qtyPerUnit,
                 required,
                 available,
