@@ -1,11 +1,18 @@
 'use server';
 
-import { PrismaClient } from '@prisma/client';
+import { prisma } from '@/lib/prisma';
+import { getSession } from '@/lib/auth';
 
-const prisma = new PrismaClient();
+const UNAUTHORIZED = { success: false as const, error: 'Unauthorized' };
+
+async function isLoggedIn(): Promise<boolean> {
+    const session = await getSession();
+    return Boolean(session?.user);
+}
 
 export async function getUnmappedItems() {
     try {
+        if (!(await isLoggedIn())) return UNAUTHORIZED;
         const unmappedLines = await prisma.pOLine.findMany({
             where: {
                 itemId: null,
@@ -27,6 +34,7 @@ export async function getUnmappedItems() {
 
 export async function getInternalItems() {
     try {
+        if (!(await isLoggedIn())) return UNAUTHORIZED;
         const items = await prisma.item.findMany({
             where: { deletedAt: null },
             select: {
@@ -45,6 +53,7 @@ export async function getInternalItems() {
 
 export async function saveSkuMapping(externalSku: string, externalName: string, internalItemId: number) {
     try {
+        if (!(await isLoggedIn())) return UNAUTHORIZED;
         await prisma.$transaction(async (tx) => {
             // 1. Create Mapping Record so future webhooks match it
             await tx.externalMapping.upsert({
@@ -129,6 +138,7 @@ export async function saveSkuMapping(externalSku: string, externalName: string, 
 
 export async function deleteUnmappedItem(externalSku: string, externalName: string) {
     try {
+        if (!(await isLoggedIn())) return UNAUTHORIZED;
         await prisma.$transaction(async (tx) => {
             // Find all lines with this unidentified SKU
             const linesToDelete = await tx.pOLine.findMany({

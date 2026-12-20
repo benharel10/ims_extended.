@@ -1,28 +1,41 @@
 import { NextResponse } from 'next/server';
 import type { NextRequest } from 'next/server';
-import { updateSession } from '@/lib/auth';
+import { decrypt, updateSession } from '@/lib/auth';
+
+/** True when the request carries a session cookie with a valid, unexpired signature. */
+async function hasValidSession(request: NextRequest): Promise<boolean> {
+    const token = request.cookies.get('session')?.value;
+    if (!token) return false;
+    try {
+        const payload = await decrypt(token);
+        return Boolean(payload?.user?.id);
+    } catch {
+        return false;
+    }
+}
 
 export async function middleware(request: NextRequest) {
-    if (request.nextUrl.pathname.startsWith('/login')) {
-        return await updateSession(request);
+    const { pathname } = request.nextUrl;
+
+    if (pathname.startsWith('/login')) {
+        return (await updateSession(request)) ?? NextResponse.next();
     }
 
-    // Check for cookie
-    const session = request.cookies.get('session');
-
-    // Protect all routes except login and static
-    if (!session && !request.nextUrl.pathname.startsWith('/login') && !request.nextUrl.pathname.startsWith('/_next') && !request.nextUrl.pathname.includes('.')) {
-        return NextResponse.redirect(new URL('/login', request.url));
+    // Protect all routes except login and static files (paths with an extension)
+    if (!pathname.includes('.') && !(await hasValidSession(request))) {
+        const res = NextResponse.redirect(new URL('/login', request.url));
+        res.cookies.delete('session');
+        return res;
     }
 
-    return await updateSession(request);
+    return (await updateSession(request)) ?? NextResponse.next();
 }
 
 export const config = {
     matcher: [
         /*
          * Match all request paths except for the ones starting with:
-         * - api (API routes)
+         * - api (API routes — the iCount webhook authenticates with its own secret)
          * - _next/static (static files)
          * - _next/image (image optimization files)
          * - favicon.ico (favicon file)

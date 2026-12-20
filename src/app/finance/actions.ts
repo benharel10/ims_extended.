@@ -9,7 +9,7 @@ import { logError } from '@/lib/errorLogger';
 export async function getSyncLogs() {
     try {
         const session = await getSession();
-        if (!session?.user) return { success: false, error: 'Unauthorized' };
+        if (session?.user?.role !== 'Admin') return { success: false, error: 'Unauthorized — Admin only' };
 
         const logs = await prisma.iCountSyncLog.findMany({
             orderBy: { timestamp: 'desc' },
@@ -27,7 +27,7 @@ export async function getSyncLogs() {
 export async function getFinancialSummary() {
     try {
         const session = await getSession();
-        if (!session?.user) return { success: false, error: 'Unauthorized' };
+        if (session?.user?.role !== 'Admin') return { success: false, error: 'Unauthorized — Admin only' };
 
         // Calculate aggregations directly in the database to avoid transferring all item rows
         const rows = await prisma.$queryRaw<[{ type: string, value: number }]>`
@@ -68,7 +68,7 @@ type MonthBucket = {
 export async function getFinancialDataForChart() {
     try {
         const session = await getSession();
-        if (!session?.user) return { success: false, error: 'Unauthorized' };
+        if (session?.user?.role !== 'Admin') return { success: false, error: 'Unauthorized — Admin only' };
 
         // Use raw SQL to aggregate monthly financial metrics directly in the database,
         // transmitting only ~12-24 aggregate rows instead of thousands of SalesLine items.
@@ -81,7 +81,7 @@ export async function getFinancialDataForChart() {
             FROM "SalesLine" l
             JOIN "SalesOrder" o ON l."soId" = o.id
             JOIN "Item" i ON l."itemId" = i.id
-            WHERE o.status != 'Draft'
+            WHERE o.status NOT IN ('Draft', 'Cancelled')
             GROUP BY "monthKey", "monthLabel"
             ORDER BY "monthKey" ASC
         `;

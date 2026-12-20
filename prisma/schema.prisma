@@ -34,30 +34,30 @@ model ItemStock {
 }
 
 model Item {
-  id                     Int                @id @default(autoincrement())
-  sku                    String             @unique
-  icountId               Int?               @unique
+  id                     Int                      @id @default(autoincrement())
+  sku                    String                   @unique
+  icountId               Int?                     @unique
   name                   String
   description            String?
-  type                   String             @default("Raw")
-  minStock               Decimal            @default(0) @db.Decimal(20, 8)
-  currentStock           Decimal            @default(0) @db.Decimal(20, 8)
-  cost                   Float              @default(0.0)
-  price                  Float              @default(0.0)
-  isSerialized           Boolean            @default(false)
+  type                   String                   @default("Raw")
+  minStock               Decimal                  @default(0) @db.Decimal(20, 8)
+  currentStock           Decimal                  @default(0) @db.Decimal(20, 8)
+  cost                   Float                    @default(0.0)
+  price                  Float                    @default(0.0)
+  isSerialized           Boolean                  @default(false)
   revision               String?
   warehouse              String?
   brand                  String?
-  createdAt              DateTime           @default(now())
-  updatedAt              DateTime           @updatedAt
-  uom                    String             @default("Units")
+  createdAt              DateTime                 @default(now())
+  updatedAt              DateTime                 @updatedAt
+  uom                    String                   @default("Units")
   deletedAt              DateTime?
-  version                Int                @default(0)
-  allocatedStock         Decimal            @default(0) @db.Decimal(20, 8)
+  version                Int                      @default(0)
+  allocatedStock         Decimal                  @default(0) @db.Decimal(20, 8)
   inspectionTemplateName String?
   inspectionTemplateUrl  String?
-  childBOMs              BOM[]              @relation("Child")
-  parentBOMs             BOM[]              @relation("Parent")
+  childBOMs              BOM[]                    @relation("Child")
+  parentBOMs             BOM[]                    @relation("Parent")
   externalMappings       ExternalMapping[]
   inspectionRecords      InspectionRecord[]
   stocks                 ItemStock[]
@@ -67,6 +67,7 @@ model Item {
   salesLines             SalesLine[]
   salesOrders            SalesOrder[]
   serialized             SerializedItem[]
+  productionComponents   ProductionRunComponent[]
 
   @@index([deletedAt])
   @@index([sku])
@@ -153,7 +154,7 @@ model SalesOrder {
   updatedAt           DateTime        @updatedAt
   productionRunId     Int?
   itemId              Int?
-  quantity            Decimal?       @db.Decimal(20, 8)
+  quantity            Decimal?        @db.Decimal(20, 8)
   isAllocated         Boolean         @default(false)
   customerOrderNumber String?
   productionRuns      ProductionRun[] @relation("SalesOrderProduction")
@@ -245,21 +246,35 @@ model PackageItem {
 }
 
 model ProductionRun {
-  id              Int              @id @default(autoincrement())
+  id              Int                      @id @default(autoincrement())
   itemId          Int
-  quantity        Decimal          @db.Decimal(20, 8)
-  status          String           @default("Completed")
-  createdAt       DateTime         @default(now())
-  updatedAt       DateTime         @updatedAt
+  quantity        Decimal                  @db.Decimal(20, 8)
+  status          String                   @default("Completed")
+  createdAt       DateTime                 @default(now())
+  updatedAt       DateTime                 @updatedAt
   fromWarehouseId Int?
   toWarehouseId   Int?
   salesOrderId    Int?
-  fromWarehouse   Warehouse?       @relation("ProductionFrom", fields: [fromWarehouseId], references: [id])
-  item            Item             @relation(fields: [itemId], references: [id], onDelete: Cascade)
-  salesOrder      SalesOrder?      @relation("SalesOrderProduction", fields: [salesOrderId], references: [id])
-  toWarehouse     Warehouse?       @relation("ProductionTo", fields: [toWarehouseId], references: [id])
+  fromWarehouse   Warehouse?               @relation("ProductionFrom", fields: [fromWarehouseId], references: [id])
+  item            Item                     @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  salesOrder      SalesOrder?              @relation("SalesOrderProduction", fields: [salesOrderId], references: [id])
+  toWarehouse     Warehouse?               @relation("ProductionTo", fields: [toWarehouseId], references: [id])
   salesOrders     SalesOrder[]
   serializedItems SerializedItem[]
+  components      ProductionRunComponent[]
+}
+
+/// BOM snapshot taken when a production run is created, so editing or deleting the run
+/// reverses exactly what was consumed even if the BOM changed later.
+model ProductionRunComponent {
+  id         Int           @id @default(autoincrement())
+  runId      Int
+  itemId     Int
+  qtyPerUnit Decimal       @db.Decimal(20, 8)
+  run        ProductionRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+  item       Item          @relation(fields: [itemId], references: [id], onDelete: Cascade)
+
+  @@index([runId])
 }
 
 model User {

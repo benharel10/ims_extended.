@@ -42,6 +42,7 @@ type Item = {
     price: number;
     brand?: string | null;
     isSerialized?: boolean;
+    stocks?: { warehouseId: number; quantity: number }[];
 };
 
 import { useSystem } from '@/components/SystemProvider';
@@ -273,6 +274,25 @@ export default function SalesPage() {
         } else {
             showAlert(res.error || 'Failed to add customer', 'error');
         }
+    }
+
+    async function handleCancelOrder(order: { id: number; soNumber: string; lines: { quantity: number; shipped: number }[] }) {
+        const anySupplied = order.lines.some(l => Number(l.shipped) > 0);
+        showConfirm(
+            `Cancel order ${order.soNumber}?`,
+            async () => {
+                const res = await updateSalesOrderStatus(order.id, 'Cancelled');
+                if (res.success) {
+                    showAlert(`Order ${order.soNumber} cancelled`, 'success');
+                    loadOrders();
+                } else {
+                    showAlert(res.error || 'Failed to cancel order', 'error');
+                }
+            },
+            anySupplied
+                ? 'Reserved stock for the unsupplied quantities will be released. Items already supplied are NOT returned to stock.'
+                : 'Reserved stock for this order will be released.'
+        );
     }
 
     async function handleConfirmOrder(id: number) {
@@ -627,6 +647,16 @@ export default function SalesPage() {
                                                                 Confirm
                                                             </button>
                                                         )}
+                                                        {isAdmin && (order.status === 'Confirmed' || order.status === 'Shipped') && (
+                                                            <button
+                                                                className="btn btn-outline"
+                                                                style={{ fontSize: '0.8rem', padding: '0.4rem 0.8rem', color: '#f59e0b', borderColor: '#f59e0b' }}
+                                                                onClick={() => handleCancelOrder(order)}
+                                                                title="Cancel order and release reserved stock"
+                                                            >
+                                                                Cancel
+                                                            </button>
+                                                        )}
                                                         {isAdmin && (
                                                             <button
                                                                 className="btn btn-outline"
@@ -785,8 +815,14 @@ function OrderDetails({ order, items, onClose, onUpdate, itemSearch, setItemSear
             showAlert('Please enter a valid shipped quantity', 'warning');
             return;
         }
+        const line = order.lines.find((l: { id: number }) => l.id === lineId) as { shipped: number } | undefined;
+        const isIncrease = line && val > Number(line.shipped);
+        if (isIncrease && !editShippedWarehouse) {
+            showAlert('Select the warehouse the extra quantity is supplied from', 'warning');
+            return;
+        }
         setUpdatingShipped(true);
-        const res = await updateSalesLineShippedQty(lineId, val);
+        const res = await updateSalesLineShippedQty(lineId, val, isIncrease ? parseInt(editShippedWarehouse) : undefined);
         setUpdatingShipped(false);
         if (res.success) {
             setEditingLineId(null);
@@ -807,7 +843,24 @@ function OrderDetails({ order, items, onClose, onUpdate, itemSearch, setItemSear
     // Supply modal state
     const [showSupplyModal, setShowSupplyModal] = useState(false);
     const [supplyQuantities, setSupplyQuantities] = useState<Record<number, number>>({});
+    const [supplyWarehouse, setSupplyWarehouse] = useState('');
     const [supplying, setSupplying] = useState(false);
+    const [editShippedWarehouse, setEditShippedWarehouse] = useState('');
+
+    async function ensureWarehousesLoaded() {
+        if (warehouses.length === 0) {
+            const wRes = await getWarehouses();
+            if (wRes.success && wRes.data) setWarehouses(wRes.data);
+        }
+    }
+
+    /** Stock of an item in one warehouse, from the item list loaded by getSellableItems */
+    function stockInWarehouse(itemId: number, warehouseId: string): number {
+        if (!warehouseId) return 0;
+        const product = items.find((i: Item) => i.id === itemId);
+        const stock = product?.stocks?.find((s: { warehouseId: number; quantity: number }) => s.warehouseId === parseInt(warehouseId));
+        return Number(stock?.quantity ?? 0);
+    }
 
     // Filter items
     const filteredItems = items.filter((i: Item) => {
@@ -856,6 +909,8 @@ function OrderDetails({ order, items, onClose, onUpdate, itemSearch, setItemSear
             if (pending > 0) initialQs[l.id] = pending;
         });
         setSupplyQuantities(initialQs);
+        setSupplyWarehouse('');
+        await ensureWarehousesLoaded();
         setShowSupplyModal(true);
     }
 
@@ -868,9 +923,13 @@ function OrderDetails({ order, items, onClose, onUpdate, itemSearch, setItemSear
             showAlert('No quantities to supply', 'info');
             return;
         }
+        if (!supplyWarehouse) {
+            showAlert('Select the warehouse you are supplying from', 'warning');
+            return;
+        }
 
         setSupplying(true);
-        const res = await supplySOItems(order.id, itemsToSupply);
+        const res = await supplySOItems(order.id, itemsToSupply, parseInt(supplyWarehouse));
         setSupplying(false);
 
         if (res.success) {
@@ -1304,6 +1363,27 @@ function OrderDetails({ order, items, onClose, onUpdate, itemSearch, setItemSear
                                                                     disabled={updatingShipped}
                                                                     autoFocus
                                                                 />
+                                                                {parseFloat(editShippedVal) > shipped && (
+                                                                    <select
+                                                                        value={editShippedWarehouse}
+                                                                        onChange={(e) => setEditShippedWarehouse(e.target.value)}
+                                                                        disabled={updatingShipped}
+                                                                        title="Warehouse the extra quantity is supplied from"
+                                                                        style={{
+                                                                            padding: '0.25rem',
+                                                                            background: 'var(--bg-dark)',
+                                                                            border: '1px solid var(--border-color)',
+                                                                            borderRadius: '4px',
+                                                                            color: 'white',
+                                                                            maxWidth: '140px'
+                                                                        }}
+                                                                    >
+                                                                        <option value="">From warehouse...</option>
+                                                                        {warehouses.map((w: { id: number; name: string }) => (
+                                                                            <option key={w.id} value={w.id}>{w.name}</option>
+                                                                        ))}
+                                                                    </select>
+                                                                )}
                                                                 <button
                                                                     className="btn btn-sm btn-primary"
                                                                     style={{ padding: '0.2rem 0.4rem', fontSize: '0.75rem' }}
@@ -1329,6 +1409,8 @@ function OrderDetails({ order, items, onClose, onUpdate, itemSearch, setItemSear
                                                                         onClick={() => {
                                                                             setEditingLineId(line.id);
                                                                             setEditShippedVal(String(shipped));
+                                                                            setEditShippedWarehouse('');
+                                                                            ensureWarehousesLoaded();
                                                                         }}
                                                                         style={{
                                                                             background: 'none',
@@ -1777,8 +1859,23 @@ function OrderDetails({ order, items, onClose, onUpdate, itemSearch, setItemSear
                     <div className="card" style={{ width: '600px', maxWidth: '90%' }} onClick={(e) => e.stopPropagation()}>
                         <h3 style={{ marginBottom: '1.5rem' }}>Supply Order {order.soNumber}</h3>
                         <p style={{ color: 'var(--text-muted)', fontSize: '0.9rem', marginBottom: '1rem' }}>
-                            Enter the quantities you are shipping for each line. Stock will be deducted automatically from whichever warehouse has it.
+                            Choose the warehouse you are supplying from and enter the quantities for each line. Stock is deducted from that warehouse only.
                         </p>
+
+                        <div style={{ marginBottom: '1rem' }}>
+                            <label style={{ display: 'block', marginBottom: '0.5rem', fontSize: '0.875rem' }}>Supply from warehouse</label>
+                            <select
+                                className="input-group"
+                                style={{ width: '100%', padding: '0.5rem', margin: 0 }}
+                                value={supplyWarehouse}
+                                onChange={(e) => setSupplyWarehouse(e.target.value)}
+                            >
+                                <option value="">Select warehouse...</option>
+                                {warehouses.map((w: { id: number; name: string }) => (
+                                    <option key={w.id} value={w.id}>{w.name}</option>
+                                ))}
+                            </select>
+                        </div>
                         
                         <div style={{ maxHeight: '40vh', overflowY: 'auto', marginBottom: '1.5rem', border: '1px solid var(--border-color)', borderRadius: '4px' }}>
                             <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.9rem' }}>
@@ -1786,6 +1883,7 @@ function OrderDetails({ order, items, onClose, onUpdate, itemSearch, setItemSear
                                     <tr>
                                         <th style={{ padding: '0.5rem', textAlign: 'left' }}>Item</th>
                                         <th style={{ padding: '0.5rem', textAlign: 'right' }}>Pending</th>
+                                        <th style={{ padding: '0.5rem', textAlign: 'right' }}>In Warehouse</th>
                                         <th style={{ padding: '0.5rem', textAlign: 'right' }}>Supply Qty</th>
                                     </tr>
                                 </thead>
@@ -1800,6 +1898,13 @@ function OrderDetails({ order, items, onClose, onUpdate, itemSearch, setItemSear
                                                     <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>{product?.sku}</div>
                                                 </td>
                                                 <td style={{ padding: '0.75rem 0.5rem', textAlign: 'right' }}>{pending}</td>
+                                                <td style={{
+                                                    padding: '0.75rem 0.5rem',
+                                                    textAlign: 'right',
+                                                    color: supplyWarehouse && stockInWarehouse(line.itemId, supplyWarehouse) < (supplyQuantities[line.id] || 0) ? 'var(--danger)' : 'var(--text-muted)'
+                                                }}>
+                                                    {supplyWarehouse ? stockInWarehouse(line.itemId, supplyWarehouse) : '-'}
+                                                </td>
                                                 <td style={{ padding: '0.75rem 0.5rem', textAlign: 'right' }}>
                                                     <input
                                                         type="number"

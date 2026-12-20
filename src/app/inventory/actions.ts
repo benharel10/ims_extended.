@@ -94,7 +94,8 @@ export async function getItems(
 ) {
     try {
         const session = await getSession();
-        const isAdmin = session?.user?.role === 'Admin';
+        if (!session?.user) return { success: false, error: 'Unauthorized' };
+        const isAdmin = session.user.role === 'Admin';
 
         const skip = (page - 1) * limit;
 
@@ -304,11 +305,14 @@ export async function updateItem(id: number, data: {
 
         const isAdminOrWarehouse = session.user.role === 'Admin' || session.user.role === 'Warehouse';
 
+        const isAdmin = session.user.role === 'Admin';
+
         const updateData: any = {
             sku,
             name: data.name.trim(),
             type: data.type,
-            cost: data.cost,
+            // Non-admins never see the real cost (getItems sends them 0), so never let them overwrite it
+            ...(isAdmin ? { cost: data.cost } : {}),
             price: data.price,
             minStock: data.minStock,
             revision: data.revision,
@@ -342,7 +346,7 @@ export async function updateItem(id: number, data: {
         await logAudit(session.user.id, 'UPDATE_ITEM', 'Item', id, { 
             sku: data.sku, 
             name: data.name, 
-            cost: data.cost, 
+            ...(isAdmin ? { cost: data.cost } : {}), 
             price: data.price,
             warehouse: data.warehouse,
             isSerialized: data.isSerialized
@@ -517,7 +521,7 @@ export async function transferItemStock(
 export async function updateItemCost(id: number, newCost: number) {
     try {
         const session = await getSession();
-        if (!session?.user) return { success: false, error: 'Unauthorized' };
+        if (session?.user?.role !== 'Admin') return { success: false, error: 'Unauthorized — Admin only' };
         if (newCost < 0) return { success: false, error: 'Cost cannot be negative' };
 
         const currentItem = await prisma.item.findUnique({ where: { id }, select: { version: true } });
@@ -717,7 +721,7 @@ export async function importItems(itemsData: ImportItemData[]) {
                             cost: row.cost ?? Number(existing.cost),
                             price: row.price ?? Number(existing.price),
                             minStock: row.minStock ?? Number(existing.minStock),
-                            currentStock: row.currentStock ?? Number(existing.currentStock),
+                            // currentStock is only changed through a warehouse (below), so it stays equal to the sum of ItemStock
                             description: row.description || existing.description,
                             revision: row.revision || existing.revision,
                             warehouse: row.warehouse || existing.warehouse,
@@ -739,7 +743,7 @@ export async function importItems(itemsData: ImportItemData[]) {
                             cost: row.cost ?? 0,
                             price: row.price ?? 0,
                             minStock: row.minStock ?? 0,
-                            currentStock: row.currentStock ?? 0,
+                            currentStock: 0,
                             description: row.description,
                             revision: row.revision || '',
                             warehouse: row.warehouse || '',
@@ -768,9 +772,11 @@ export async function importItems(itemsData: ImportItemData[]) {
                             where: { id: item.id },
                             data: { currentStock: totalStock }
                         });
-                    } else if (!warehouse) {
-                        errors.push(`Warning: Warehouse "${row.warehouse}" not found for SKU ${row.sku}. Stock stored as legacy field only.`);
+                    } else if (!warehouse && row.currentStock !== undefined) {
+                        errors.push(`Warning: Warehouse "${row.warehouse}" not found for SKU ${row.sku}. Stock quantity was not imported.`);
                     }
+                } else if (row.currentStock !== undefined) {
+                    errors.push(`Warning: No warehouse given for SKU ${row.sku}. Stock quantity was not imported.`);
                 }
             } catch (e: unknown) {
                 const msg = e instanceof Error ? e.message : String(e);

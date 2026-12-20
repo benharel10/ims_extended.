@@ -1,9 +1,19 @@
 'use server'
 
 import { prisma } from '@/lib/prisma';
+import { getSession } from '@/lib/auth';
+
+const ADMIN_ONLY = { success: false as const, error: 'Unauthorized — Admin only' };
+
+/** Reports expose costs and margins, so they are restricted to admins (the nav hides them from everyone else). */
+async function isAdmin(): Promise<boolean> {
+    const session = await getSession();
+    return session?.user?.role === 'Admin';
+}
 
 export async function getInventoryValuation() {
     try {
+        if (!(await isAdmin())) return ADMIN_ONLY;
         const items = await prisma.item.findMany({
             where: { currentStock: { gt: 0 }, deletedAt: null },
             select: { id: true, sku: true, name: true, type: true, currentStock: true, cost: true },
@@ -29,8 +39,9 @@ export async function getInventoryValuation() {
 
 export async function getSalesPerformance() {
     try {
+        if (!(await isAdmin())) return ADMIN_ONLY;
         const orders = await prisma.salesOrder.findMany({
-            where: { status: { not: 'Draft' } },
+            where: { status: { notIn: ['Draft', 'Cancelled'] } },
             include: {
                 lines: {
                     include: { item: { select: { cost: true } } }
@@ -74,6 +85,7 @@ export async function getSalesPerformance() {
 
 export async function getProductionReport() {
     try {
+        if (!(await isAdmin())) return ADMIN_ONLY;
         const runs = await prisma.productionRun.findMany({
             include: { item: true },
             orderBy: { createdAt: 'desc' },
@@ -94,6 +106,7 @@ export async function getProductionReport() {
 
 export async function getPurchaseOrderReport() {
     try {
+        if (!(await isAdmin())) return ADMIN_ONLY;
         const pos = await prisma.purchaseOrder.findMany({
             include: {
                 lines: { include: { item: { select: { cost: true } } } }
@@ -138,6 +151,7 @@ export async function getPurchaseOrderReport() {
 
 export async function getLowStockReport() {
     try {
+        if (!(await isAdmin())) return ADMIN_ONLY;
         const items = await prisma.item.findMany({
             where: {
                 currentStock: {
@@ -176,6 +190,7 @@ export async function getLowStockReport() {
 
 export async function getWarehouseComparison() {
     try {
+        if (!(await isAdmin())) return ADMIN_ONLY;
         const warehouses = await prisma.warehouse.findMany({
             include: {
                 stocks: {
@@ -216,6 +231,7 @@ export async function getWarehouseComparison() {
 
 export async function getReportSummary() {
     try {
+        if (!(await isAdmin())) return ADMIN_ONLY;
         const [
             inventoryValueRes,
             lowStockRes,
@@ -227,7 +243,7 @@ export async function getReportSummary() {
         ] = await Promise.all([
             prisma.$queryRaw<[{ value: number }]>`SELECT COALESCE(SUM(CAST(cost AS DOUBLE PRECISION) * CAST("currentStock" AS DOUBLE PRECISION)), 0) as value FROM "Item" WHERE "deletedAt" IS NULL`,
             prisma.$queryRaw<[{ count: bigint }]>`SELECT COUNT(*) as count FROM "Item" WHERE "currentStock" < "minStock" AND "deletedAt" IS NULL`,
-            prisma.$queryRaw<[{ value: number }]>`SELECT COALESCE(SUM(CAST(l.quantity AS DOUBLE PRECISION) * CAST(l."unitPrice" AS DOUBLE PRECISION)), 0) as value FROM "SalesLine" l JOIN "SalesOrder" o ON l."soId" = o.id WHERE o.status != 'Draft'`,
+            prisma.$queryRaw<[{ value: number }]>`SELECT COALESCE(SUM(CAST(l.quantity AS DOUBLE PRECISION) * CAST(l."unitPrice" AS DOUBLE PRECISION)), 0) as value FROM "SalesLine" l JOIN "SalesOrder" o ON l."soId" = o.id WHERE o.status NOT IN ('Draft', 'Cancelled')`,
             prisma.$queryRaw<[{ value: number }]>`SELECT COALESCE(SUM(CAST(r.quantity AS DOUBLE PRECISION) * CAST(i.cost AS DOUBLE PRECISION)), 0) as value FROM "ProductionRun" r JOIN "Item" i ON r."itemId" = i.id`,
             prisma.$queryRaw<[{ count: bigint }]>`SELECT COUNT(*) as count FROM "Item" WHERE "deletedAt" IS NULL`,
             prisma.purchaseOrder.count({ where: { status: { not: 'Completed' } } }),
@@ -260,6 +276,7 @@ export async function getReportSummary() {
 
 export async function getProfitLossReport(year?: number, month?: number) {
     try {
+        if (!(await isAdmin())) return ADMIN_ONLY;
         // Build date filter
         let dateFilter: any = {};
 
@@ -289,7 +306,7 @@ export async function getProfitLossReport(year?: number, month?: number) {
         const salesOrders = await prisma.salesOrder.findMany({
             where: {
                 ...dateFilter,
-                status: { not: 'Draft' }
+                status: { notIn: ['Draft', 'Cancelled'] }
             },
             include: {
                 lines: {
@@ -370,7 +387,7 @@ export async function getProfitLossReport(year?: number, month?: number) {
                             gte: monthStart,
                             lte: monthEnd
                         },
-                        status: { not: 'Draft' }
+                        status: { notIn: ['Draft', 'Cancelled'] }
                     },
                     include: {
                         lines: {

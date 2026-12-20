@@ -1,10 +1,25 @@
 'use server'
 
 import { prisma } from '@/lib/prisma';
+import { getSession } from '@/lib/auth';
 import { revalidatePath } from 'next/cache';
+
+const EMPTY_STATS = {
+    totalValue: 0,
+    lowStockCount: 0,
+    pendingPOs: 0,
+    totalItems: 0,
+    recentShipments: 0,
+    warehouseValues: {} as { [key: string]: number },
+    stockAccuracy: 0,
+    activeProduction: 0
+};
 
 export async function getDashboardStats() {
     try {
+        const session = await getSession();
+        if (!session?.user) return EMPTY_STATS;
+
         // 1. Total Inventory Value
         // Sum of (cost * currentStock) for all items
         // NOTE: The following lines appear to be misplaced login/user creation logic.
@@ -128,6 +143,9 @@ export type ActivityItem = {
 
 export async function getRecentActivity(): Promise<ActivityItem[]> {
     try {
+        const session = await getSession();
+        if (!session?.user) return [];
+
         const [shipments, pos, items] = await Promise.all([
             prisma.shipment.findMany({
                 take: 5,

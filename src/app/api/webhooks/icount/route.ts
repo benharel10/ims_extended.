@@ -3,6 +3,48 @@ import { PrismaClient } from '@prisma/client';
 
 const prisma = new PrismaClient();
 
+/** Payload keys that may hold the expected delivery date, in order of preference. */
+const DUE_DATE_KEYS = ['delivery_date', 'delivery_time', 'due_date', 'duedate', 'supply_date', 'supplydate', 'expected_date', 'date_due'];
+
+function findDueDateKey(payload: Record<string, unknown>): string | null {
+    for (const key of DUE_DATE_KEYS) {
+        if (payload[key] !== undefined && payload[key] !== null && payload[key] !== '') return key;
+    }
+    // Fallback: any other field whose name mentions due / delivery / supply
+    const candidate = Object.keys(payload).find(k => /due|deliver|supply/i.test(k) && payload[k] !== '' && payload[k] !== null);
+    return candidate ?? null;
+}
+
+/**
+ * Parses the date formats iCount documents may use: ISO (2026-12-25), Israeli day-first
+ * (25/12/2026, 25.12.2026, 25-12-2026) and compact (20261225). Returns null when it isn't a date.
+ */
+function parseICountDate(value: unknown): Date | null {
+    if (value === undefined || value === null || value === '') return null;
+    const str = String(value).trim();
+
+    const dayFirst = str.match(/^(\d{1,2})[\/.\-](\d{1,2})[\/.\-](\d{2,4})$/);
+    if (dayFirst) {
+        const [, d, m, y] = dayFirst;
+        const year = y.length === 2 ? 2000 + Number(y) : Number(y);
+        const dt = new Date(Date.UTC(year, Number(m) - 1, Number(d)));
+        return isNaN(dt.getTime()) ? null : dt;
+    }
+
+    const compact = str.match(/^(\d{4})(\d{2})(\d{2})$/);
+    if (compact) {
+        const [, y, m, d] = compact;
+        const dt = new Date(Date.UTC(Number(y), Number(m) - 1, Number(d)));
+        return isNaN(dt.getTime()) ? null : dt;
+    }
+
+    // A bare number is a count of days, not a date
+    if (/^\d+$/.test(str)) return null;
+
+    const dt = new Date(str);
+    return isNaN(dt.getTime()) ? null : dt;
+}
+
 export async function POST(req: Request) {
     let payload: any = {};
     let rawPayload = '';
@@ -55,21 +97,23 @@ export async function POST(req: Request) {
         const vendor_name = payload.client_name;
         const total_cost = Number(payload.total_amount) || 0;
         
-        const docDate = payload.doc_date ? new Date(payload.doc_date) : null;
+        const docDate = parseICountDate(payload.doc_date);
         let lead_time_days = 0;
         let dueDate: Date | null = null;
-        const rawDeliveryDate = payload.delivery_date || payload.delivery_time;
-        if (rawDeliveryDate) {
-            const dt = new Date(rawDeliveryDate);
-            if (!isNaN(dt.getTime())) {
+        const dueDateKey = findDueDateKey(payload);
+        const rawDeliveryDate = dueDateKey ? payload[dueDateKey] : undefined;
+        if (rawDeliveryDate !== undefined && rawDeliveryDate !== null && rawDeliveryDate !== '') {
+            const dt = parseICountDate(rawDeliveryDate);
+            if (dt) {
                 dueDate = dt;
                 const diffTime = dt.getTime() - new Date().getTime();
                 lead_time_days = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
             } else {
+                // Some documents send a number of days instead of a date
                 lead_time_days = Number(rawDeliveryDate) || 0;
             }
         }
-        
+
         // items_array ➔ Loop through and map item_sku to our sku, and item_quantity to our quantity
         let items_array = payload.items;
         if (typeof items_array === 'string') {
@@ -153,12 +197,9 @@ export async function POST(req: Request) {
              if (existingPo) {
                  // Calculate leadTimeDays relative to the original createdAt to keep the Due Date correct
                  let updatedLeadTime = lead_time_days;
-                 if (rawDeliveryDate) {
-                     const dt = new Date(rawDeliveryDate);
-                     if (!isNaN(dt.getTime())) {
-                         const diffTime = dt.getTime() - new Date(existingPo.createdAt).getTime();
-                         updatedLeadTime = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
-                     }
+                 if (dueDate) {
+                     const diffTime = dueDate.getTime() - new Date(existingPo.createdAt).getTime();
+                     updatedLeadTime = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
                  }
 
                  // Preserve already-received quantities per line (match by internalItemId, or newItemSku, or newItemName)
@@ -245,6 +286,20 @@ export async function POST(req: Request) {
                  });
              }
         });
+
+        // Diagnostic trail: which fields arrived and which one (if any) was used as the due date.
+        // Visible to admins under Finance › iCount sync logs.
+        try {
+            await prisma.iCountSyncLog.create({
+                data: {
+                    entityType: 'PurchaseOrder',
+                    entityId: 0,
+                    action: 'Webhook',
+                    status: dueDate ? 'Success' : 'NoDueDate',
+                    message: `PO ${order_number}: due date ${dueDate ? `${dueDate.toISOString().slice(0, 10)} (from "${dueDateKey}")` : `not found (raw: ${JSON.stringify(rawDeliveryDate ?? null)})`}. Fields: ${Object.keys(payload).filter(k => k !== 'secret' && k !== 'token').join(', ')}`
+                }
+            });
+        } catch { /* never fail the webhook because of logging */ }
 
         // Response: Return res.sendStatus(200) only after the data has been successfully committed to Neon.
         return NextResponse.json({ message: 'OK' }, { status: 200 });

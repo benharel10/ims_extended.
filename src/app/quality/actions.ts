@@ -69,6 +69,8 @@ export async function getInspectionRecords(filters?: {
     search?: string;
 }) {
     try {
+        const session = await getSession();
+        if (!session?.user) return { success: false, error: 'Unauthorized' };
         const where: any = {};
         if (filters?.itemId) where.itemId = filters.itemId;
         if (filters?.poId) where.poId = filters.poId;
